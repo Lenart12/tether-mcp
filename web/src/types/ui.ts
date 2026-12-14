@@ -13,9 +13,10 @@ export interface DiffFile {
 
 export interface SplitTab {
   id: string;
-  kind: "review" | "diff" | "file";
+  kind: "review" | "diff" | "file" | "tasks";
   title: string;
   path?: string;
+  taskId?: string;
   diffText?: string;
   content?: string;
   loading?: boolean;

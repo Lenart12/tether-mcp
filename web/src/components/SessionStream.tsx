@@ -1,5 +1,5 @@
 import React, { useLayoutEffect, useRef, useState } from "react";
-import { AlertTriangle, ArrowUp, Check, ChevronRight, Cloud, Copy, Folder, Laptop, Send, Square } from "lucide-react";
+import { AlertTriangle, ArrowUp, Check, ChevronRight, Cloud, Copy, Folder, Laptop } from "lucide-react";
 import type { HandoffCard as Handoff, IdleAlertPayload, SessionInfo, SessionTimeline } from "../api";
 import type { DiffFile, StreamBlock } from "../types/ui";
 import { baseName, isOpenSession, machineName, sessionDisplayName, sessionProject } from "../utils/format";
@@ -21,8 +21,7 @@ export function SessionStream({
   onOpenDiff,
   onOpenFile,
   onSendNote,
-  onSendTaskInput,
-  onStopTask,
+  onOpenTask,
   onSelectSession,
   onCopy,
 }: {
@@ -38,14 +37,12 @@ export function SessionStream({
   onOpenDiff: (df: DiffFile) => void;
   onOpenFile: (path: string) => void;
   onSendNote: (note: string) => Promise<void>;
-  onSendTaskInput: (taskId: string, input: string) => Promise<void>;
-  onStopTask: (taskId: string) => void;
+  onOpenTask: (taskId?: string) => void;
   onSelectSession: (sessionId: string) => void;
   onCopy: (text: string, label?: string) => void;
 }) {
   const [noteDraft, setNoteDraft] = useState("");
   const [sendingNote, setSendingNote] = useState(false);
-  const [taskInputs, setTaskInputs] = useState<Record<string, string>>({});
   const scrollRef = useRef<HTMLDivElement>(null);
   const stickToBottom = useRef(true);
 
@@ -56,7 +53,7 @@ export function SessionStream({
   useLayoutEffect(() => {
     const el = scrollRef.current;
     if (el && stickToBottom.current) el.scrollTop = el.scrollHeight;
-  }, [session.id, streamBlocks, timeline?.tasks]);
+  }, [session.id, streamBlocks]);
 
   const active = isOpenSession(session);
   const project = sessionProject(session);
@@ -65,6 +62,8 @@ export function SessionStream({
   const waitingTitle = idleAlert?.latest_event?.title || pending[pending.length - 1]?.title;
   const added = changedFiles.reduce((a, f) => a + f.added, 0);
   const removed = changedFiles.reduce((a, f) => a + f.removed, 0);
+  const tasks = timeline?.tasks || [];
+  const runningCount = tasks.filter((t) => t.state === "running").length;
 
   const submitNote = async (e?: React.FormEvent) => {
     e?.preventDefault();
@@ -77,17 +76,6 @@ export function SessionStream({
       // Parent shows the error; keep the draft so the user can retry.
     } finally {
       setSendingNote(false);
-    }
-  };
-
-  const submitTaskInput = async (taskId: string) => {
-    const val = taskInputs[taskId];
-    if (!val) return;
-    try {
-      await onSendTaskInput(taskId, val);
-      setTaskInputs((prev) => ({ ...prev, [taskId]: "" }));
-    } catch {
-      // Parent shows the error.
     }
   };
 
@@ -128,6 +116,8 @@ export function SessionStream({
                     defaultOpen={idx === streamBlocks.length - 1}
                     onOpenDiff={onOpenDiff}
                     onOpenFile={onOpenFile}
+                    tasks={tasks}
+                    onOpenTask={onOpenTask}
                   />
                 );
               }
@@ -180,51 +170,6 @@ export function SessionStream({
               );
             })
           )}
-
-          {timeline?.tasks.map((task) => (
-            <div key={task.id} className="term">
-              <div className="term-head">
-                <span
-                  className={`dot ${task.state === "running" ? "green" : task.exit_code ? "red" : ""}`}
-                  title={task.state === "running" ? "Running" : `Exited with code ${task.exit_code ?? 0}`}
-                />
-                <span className="grow" title={task.command}>
-                  {task.command}
-                </span>
-                {task.state === "running" ? (
-                  <button className="btn small ghost" onClick={() => onStopTask(task.id)}>
-                    <Square size={10} /> Stop
-                  </button>
-                ) : (
-                  task.exit_code !== 0 && <span className="tool-error">Exit code {task.exit_code}</span>
-                )}
-              </div>
-              {(task.stdout || task.stderr) && (
-                <pre className="term-body">
-                  {task.stdout}
-                  {task.stderr ? `\n${task.stderr}` : ""}
-                </pre>
-              )}
-              {task.state === "running" && (
-                <form
-                  className="term-input"
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    void submitTaskInput(task.id);
-                  }}
-                >
-                  <input
-                    placeholder="Send input…"
-                    value={taskInputs[task.id] || ""}
-                    onChange={(e) => setTaskInputs((prev) => ({ ...prev, [task.id]: e.target.value }))}
-                  />
-                  <button className="icon-btn" type="submit" title="Send">
-                    <Send size={13} />
-                  </button>
-                </form>
-              )}
-            </div>
-          ))}
         </div>
       </div>
 
@@ -252,6 +197,18 @@ export function SessionStream({
               <Copy size={12} /> Copy prompt
             </button>
           </div>
+        )}
+
+        {runningCount > 0 && (
+          <button className="changes-bar" onClick={() => onOpenTask()}>
+            <span className="dot green pulse" />
+            <span className="grow">
+              {runningCount} task{runningCount === 1 ? "" : "s"} running
+            </span>
+            <span className="row muted">
+              Show <ChevronRight size={14} />
+            </span>
+          </button>
         )}
 
         {changedFiles.length > 0 && (

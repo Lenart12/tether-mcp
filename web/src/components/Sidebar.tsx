@@ -188,13 +188,18 @@ export function Sidebar({
           onMouseEnter={(e) => showHover(s, e.currentTarget)}
           onMouseLeave={hideHover}
         >
-          {attention[s.id] ? (
-            <span className="dot amber" title={`Needs you · ${attention[s.id]}`} />
-          ) : working[s.id] ? (
-            <span className="dot green pulse" title="Gemini is working" />
-          ) : null}
+          {attention[s.id] && <span className="dot amber" title={`Needs you · ${attention[s.id]}`} />}
           <span className="grow ellipsis">{sessionDisplayName(s)}</span>
-          <span className="session-time">{formatRelTime(s.last_active_at)}</span>
+          {working[s.id] ? (
+            <span className="session-time cube-spinner" title="Gemini is working">
+              <i />
+              <i />
+              <i />
+              <i />
+            </span>
+          ) : (
+            <span className="session-time">{formatRelTime(s.last_active_at)}</span>
+          )}
           <button
             className="icon-btn session-more"
             title="More"

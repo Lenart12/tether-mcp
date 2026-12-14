@@ -346,6 +346,10 @@ export default function App() {
             });
           }
           setNow(Date.now());
+          // The broker bumps last_active_at on every tool call but doesn't push session_updated for it.
+          setSessions((prev) =>
+            prev.map((s) => (s.id === call.session_id ? { ...s, last_active_at: call.created_at } : s)),
+          );
           setTimeline((prev) => {
             if (!prev || prev.session.id !== call.session_id) return prev;
             if (prev.tool_calls.some((c) => c.id === call.id)) return prev;
@@ -408,7 +412,7 @@ export default function App() {
           setTimeline((prev) => {
             if (!prev || prev.session.id !== task.session_id) return prev;
             const idx = prev.tasks.findIndex((t) => t.id === task.id);
-            const tasks = idx >= 0 ? prev.tasks.map((t, i) => (i === idx ? task : t)) : [task, ...prev.tasks];
+            const tasks = idx >= 0 ? prev.tasks.map((t, i) => (i === idx ? task : t)) : [...prev.tasks, task];
             return { ...prev, tasks };
           });
           break;
@@ -562,6 +566,14 @@ export default function App() {
       prev.some((t) => t.id === "review") ? prev : [{ id: "review", kind: "review", title: "Changes" }, ...prev],
     );
     setActiveSplitTabId("review");
+  }, []);
+
+  const openTasksTab = useCallback((taskId?: string) => {
+    const tab: SplitTab = { id: "tasks", kind: "tasks", title: "Tasks", taskId };
+    setSplitTabs((prev) =>
+      prev.some((t) => t.id === "tasks") ? prev.map((t) => (t.id === "tasks" ? tab : t)) : [...prev, tab],
+    );
+    setActiveSplitTabId("tasks");
   }, []);
 
   const openDiffTab = useCallback((df: DiffFile) => {
@@ -930,19 +942,7 @@ export default function App() {
               throw err;
             }
           }}
-          onSendTaskInput={async (tid, input) => {
-            try {
-              await api.sendTaskInput(currentSession.id, tid, input.endsWith("\n") ? input : input + "\n");
-            } catch (err) {
-              showToast(`Couldn't send input: ${(err as Error).message}`);
-              throw err;
-            }
-          }}
-          onStopTask={(tid) =>
-            void api
-              .stopTask(currentSession.id, tid)
-              .catch((err) => showToast(`Couldn't stop: ${(err as Error).message}`))
-          }
+          onOpenTask={openTasksTab}
           onSelectSession={setSelectedSessionId}
           onCopy={copyText}
         />
@@ -952,12 +952,26 @@ export default function App() {
             activeTab={shownSplitTab}
             closing={!activeSplitTab}
             changedFiles={changedFiles}
+            tasks={timeline?.tasks || []}
             workspaceName={sessionWorkspace}
             onSelectTab={setActiveSplitTabId}
             onCloseTab={closeSplitTab}
             onOpenDiff={openDiffTab}
             onCopy={copyText}
             onDownloadFile={(ws, p) => void downloadFile(ws, p)}
+            onSendTaskInput={async (tid, input) => {
+              try {
+                await api.sendTaskInput(currentSession.id, tid, input.endsWith("\n") ? input : input + "\n");
+              } catch (err) {
+                showToast(`Couldn't send input: ${(err as Error).message}`);
+                throw err;
+              }
+            }}
+            onStopTask={(tid) =>
+              void api
+                .stopTask(currentSession.id, tid)
+                .catch((err) => showToast(`Couldn't stop: ${(err as Error).message}`))
+            }
           />
         )}
       </div>

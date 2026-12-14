@@ -514,6 +514,17 @@ button.chip.active {
   letter-spacing: 0.08em;
 }
 
+.task-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+}
+
+.task-list .term-body {
+  max-height: 60vh;
+}
+
 .term > .code-view {
   max-height: 280px;
   overflow: auto;

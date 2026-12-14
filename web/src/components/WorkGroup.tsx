@@ -1,8 +1,15 @@
 import { useMemo, useState } from "react";
 import { ChevronRight } from "lucide-react";
-import type { ToolCallLog } from "../api";
+import type { TaskInfo, ToolCallLog } from "../api";
 import type { DiffFile } from "../types/ui";
-import { baseName, countDiffStats, formatDuration, safeParseArgs, summarizeWorkGroup } from "../utils/format";
+import {
+  baseName,
+  countDiffStats,
+  formatDuration,
+  safeParseArgs,
+  summarizeWorkGroup,
+  taskDotClass,
+} from "../utils/format";
 import { DiffCodeViewer } from "./CodeViewer";
 import { Collapse } from "./Collapse";
 
@@ -12,12 +19,16 @@ export function WorkGroupView({
   defaultOpen,
   onOpenDiff,
   onOpenFile,
+  tasks,
+  onOpenTask,
 }: {
   calls: ToolCallLog[];
   totalMs: number;
   defaultOpen: boolean;
   onOpenDiff: (df: DiffFile) => void;
   onOpenFile: (path: string) => void;
+  tasks: TaskInfo[];
+  onOpenTask: (taskId?: string) => void;
 }) {
   const [open, setOpen] = useState(defaultOpen);
   const summary = summarizeWorkGroup(calls);
@@ -34,7 +45,14 @@ export function WorkGroupView({
       <Collapse open={open}>
         <div className="work-steps">
           {calls.map((call) => (
-            <ToolCallRow key={call.id} call={call} onOpenDiff={onOpenDiff} onOpenFile={onOpenFile} />
+            <ToolCallRow
+              key={call.id}
+              call={call}
+              onOpenDiff={onOpenDiff}
+              onOpenFile={onOpenFile}
+              tasks={tasks}
+              onOpenTask={onOpenTask}
+            />
           ))}
         </div>
       </Collapse>
@@ -46,10 +64,14 @@ function ToolCallRow({
   call,
   onOpenDiff,
   onOpenFile,
+  tasks,
+  onOpenTask,
 }: {
   call: ToolCallLog;
   onOpenDiff: (df: DiffFile) => void;
   onOpenFile: (path: string) => void;
+  tasks: TaskInfo[];
+  onOpenTask: (taskId?: string) => void;
 }) {
   const [expanded, setExpanded] = useState(false);
   const args = useMemo(() => safeParseArgs(call.arguments), [call.arguments]);
@@ -121,6 +143,61 @@ function ToolCallRow({
     );
   }
 
+  const backgroundedId =
+    call.tool_name === "run_command" ? (call.output || "").match(/^status=backgrounded task_id=(\S+)/)?.[1] : undefined;
+  if (call.tool_name === "manage_task" || backgroundedId) {
+    // start/poll/stop return a TaskInfo snapshot as JSON; send_input and list return their own shapes.
+    const out = safeParseArgs(call.output || "");
+    const action = backgroundedId ? "run" : String(args.action || "");
+    const taskId = backgroundedId || String(args.task_id || out.id || out.task_id || "");
+    const snap = tasks.find((t) => t.id === taskId) || (out.state ? (out as unknown as TaskInfo) : undefined);
+    const command = String(args.command || snap?.command || "");
+    const verb =
+      {
+        run: "Ran",
+        start: "Started",
+        poll: "Checked",
+        stop: "Stopped",
+        send_input: "Sent input to",
+        list: "Listed tasks",
+      }[action] || "Checked";
+    let body = call.output || "No output";
+    if (!call.is_error && !backgroundedId) {
+      if (action === "send_input") body = String(args.input || "");
+      else if (action === "list")
+        body = ((out.tasks as TaskInfo[]) || []).map((t) => `${t.state}  ${t.command}`).join("\n") || "No tasks";
+      else if (out.state) body = [out.stdout, out.stderr].filter(Boolean).join("\n") || "No output yet";
+    }
+    return (
+      <div className="tool-row">
+        <div className="tool-head">
+          <span className="tool-verb">{verb}</span>
+          {action !== "list" && (
+            <button className="tool-target" title={command || taskId} onClick={() => onOpenTask(taskId || undefined)}>
+              {command || "background task"}
+            </button>
+          )}
+          {snap && <span className={taskDotClass(snap)} title={snap.state} />}
+          {snap?.state === "stopped" ? (
+            <span className="muted">Stopped</span>
+          ) : snap && snap.state !== "running" && snap.exit_code ? (
+            <span className="tool-error">Exit code {snap.exit_code}</span>
+          ) : (
+            error
+          )}
+          <button className="icon-btn" title="Show output" onClick={() => setExpanded((v) => !v)}>
+            {chevron}
+          </button>
+        </div>
+        <Collapse open={expanded}>
+          <div className="term">
+            <pre className="term-body">{body}</pre>
+          </div>
+        </Collapse>
+      </div>
+    );
+  }
+
   let verb = call.tool_name.replace(/_/g, " ");
   let target = "";
   let exitCode = 0;
@@ -129,10 +206,6 @@ function ToolCallRow({
     target = String(args.command || "");
     const m = (call.output || "").match(/exit=(-?\d+)/);
     exitCode = m ? Number(m[1]) : call.is_error ? 1 : 0;
-  } else if (call.tool_name === "manage_task") {
-    const action = String(args.action || "");
-    verb = action === "start" ? "Started" : action === "stop" ? "Stopped" : "Checked";
-    target = action === "start" ? String(args.command || "") : "background task";
   } else if (call.tool_name === "read_skill") {
     verb = "Read skill";
     target = String(args.name || "");

@@ -1,12 +1,11 @@
-import type { SessionInfo, ToolCallLog } from "../api";
+import type { SessionInfo, TaskInfo, ToolCallLog } from "../api";
 import type { DiffFile, StreamBlock } from "../types/ui";
 
 export function formatRelTime(iso?: string): string {
   if (!iso) return "";
   const ms = Date.now() - new Date(iso).getTime();
-  if (Number.isNaN(ms) || ms < 0) return "now";
+  if (Number.isNaN(ms) || ms < 60000) return "now";
   const sec = Math.floor(ms / 1000);
-  if (sec < 60) return `${sec}s`;
   const min = Math.floor(sec / 60);
   if (min < 60) return `${min}m`;
   const hr = Math.floor(min / 60);
@@ -36,6 +35,11 @@ export function safeParseArgs(raw: string): Record<string, unknown> {
   } catch {
     return {};
   }
+}
+
+export function taskDotClass(task: Pick<TaskInfo, "state" | "exit_code">): string {
+  if (task.state === "running") return "dot green pulse";
+  return task.exit_code && task.state !== "stopped" ? "dot red" : "dot";
 }
 
 export function countDiffStats(diffText: string): { added: number; removed: number } {
