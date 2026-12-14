@@ -195,7 +195,7 @@ jobs:
           LDFLAGS="-s -w -X ${VER_PKG}.Version=${VERSION} -X ${VER_PKG}.Commit=${COMMIT:0:12} -X ${VER_PKG}.Date=${BUILD_DATE}"
 
           mkdir -p dist/Tether.app/Contents/MacOS dist/Tether.app/Contents/Resources
-          CGO_ENABLED=1 GOOS=darwin GOARCH=arm64 go build -trimpath -tags "desktop,production" -ldflags "${LDFLAGS}" -o dist/Tether.app/Contents/MacOS/tether-host ./cmd/host
+          CGO_ENABLED=1 CGO_LDFLAGS="-framework UniformTypeIdentifiers" GOOS=darwin GOARCH=arm64 go build -trimpath -tags "desktop,production" -ldflags "${LDFLAGS}" -o dist/Tether.app/Contents/MacOS/tether-host ./cmd/host
 
           # Build macOS .icns from icon-256.png
           mkdir -p dist/Tether.iconset

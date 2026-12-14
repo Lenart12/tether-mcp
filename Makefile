@@ -21,7 +21,7 @@ build-host-windows: build-web
 	GOOS=windows GOARCH=amd64 go build -trimpath -tags "desktop,production" -ldflags "-H windowsgui $(LDFLAGS)" -o bin/tether-host.exe ./cmd/host
 
 build-host-macos: build-web
-	go build -trimpath -tags "desktop,production" -ldflags "$(LDFLAGS)" -o bin/tether-host ./cmd/host
+	CGO_LDFLAGS="-framework UniformTypeIdentifiers" go build -trimpath -tags "desktop,production" -ldflags "$(LDFLAGS)" -o bin/tether-host ./cmd/host
 
 install-desktop: build-host
 	./bin/tether-host --install-desktop
