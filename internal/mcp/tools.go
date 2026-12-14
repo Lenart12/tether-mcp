@@ -246,7 +246,7 @@ func registeredTools() []toolDef {
 		},
 		{
 			Name:        "run_command",
-			Description: "Run a blocking shell command (e.g., ls, rg, find, git, quick tests) and return exit code, stdout, and stderr with 10 KiB spill-to-disk.",
+			Description: "Run a shell command (e.g., ls, rg, find, git, tests) with 10 KiB spill-to-disk. Long-running commands auto-promote to a background task.",
 			InputSchema: map[string]any{
 				"type":     "object",
 				"required": []string{"session_id", "command"},
@@ -254,7 +254,7 @@ func registeredTools() []toolDef {
 					"session_id": map[string]any{"type": "string", "description": "Active session_id from init_workspace."},
 					"command":    map[string]any{"type": "string", "description": "Shell command to execute."},
 					"cwd":        map[string]any{"type": "string", "description": "Optional working directory (relative to workspace or absolute)."},
-					"timeout":    map[string]any{"type": "integer", "description": "Timeout in seconds (default 30, max 300)."},
+					"timeout":    map[string]any{"type": "integer", "description": "Seconds to wait before backgrounding (default 30, max 45)."},
 				},
 			},
 			Annotations: toolAnnotations{ReadOnlyHint: false, DestructiveHint: true, IdempotentHint: false, OpenWorldHint: true},

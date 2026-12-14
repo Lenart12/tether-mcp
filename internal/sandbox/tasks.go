@@ -90,6 +90,7 @@ func (r *ringBuffer) Tail(maxBytes int) (string, int64, bool) {
 
 type taskHandle struct {
 	mu           sync.Mutex
+	eventMu      sync.Mutex
 	id           string
 	sessionID    string
 	userID       string
@@ -107,6 +108,8 @@ type taskHandle struct {
 	attach       *types.HijackedResponse
 	stopped      bool
 	suppressExit bool
+	promoted     bool
+	reaped       bool
 	doneCh       chan struct{}
 }
 
@@ -237,11 +240,7 @@ func (m *Manager) ManageTask(ctx context.Context, userID, containerID, workspace
 	}
 }
 
-func (m *Manager) taskStart(ctx context.Context, userID, containerID, workspace string, p protocol.ManageTaskParams) (string, error) {
-	if strings.TrimSpace(p.Command) == "" {
-		return "", errors.New("command is required for manage_task action=start")
-	}
-	workdir := ResolvePOSIXPath(workspace, p.Cwd)
+func (m *Manager) startTaskExec(ctx context.Context, userID, containerID, workdir, sessionID, command string, promoted bool) (*taskHandle, error) {
 	taskID := "task_" + randomHex(4)
 	pidFile := path.Join(SpillDir, taskID+".pid")
 
@@ -262,53 +261,67 @@ fi`
 		AttachStderr: true,
 		Tty:          false,
 		WorkingDir:   workdir,
-		Cmd:          []string{"/bin/sh", "-c", wrapper, "--", pidFile, p.Command},
+		Cmd:          []string{"/bin/sh", "-c", wrapper, "--", pidFile, command},
 	})
 	if err != nil {
-		return "", fmt.Errorf("create task exec: %w", err)
+		return nil, fmt.Errorf("create task exec: %w", err)
 	}
 
 	attach, err := m.cli.ContainerExecAttach(ctx, execResp.ID, container.ExecAttachOptions{})
 	if err != nil {
-		return "", fmt.Errorf("attach task exec: %w", err)
+		return nil, fmt.Errorf("attach task exec: %w", err)
 	}
 
 	h := &taskHandle{
 		id:          taskID,
-		sessionID:   p.SessionID,
+		sessionID:   sessionID,
 		userID:      userID,
 		containerID: containerID,
 		execID:      execResp.ID,
 		pidFile:     pidFile,
-		command:     p.Command,
+		command:     command,
 		cwd:         workdir,
 		state:       "running",
 		startedAt:   time.Now().UTC(),
 		stdout:      newRingBuffer(taskRingBufferBytes),
 		stderr:      newRingBuffer(taskRingBufferBytes),
 		attach:      &attach,
+		promoted:    promoted,
 		doneCh:      make(chan struct{}),
 	}
 
-	m.tasksMu.Lock()
-	if m.tasks[p.SessionID] == nil {
-		m.tasks[p.SessionID] = make(map[string]*taskHandle)
-	}
-	m.tasks[p.SessionID][taskID] = h
-	cb := m.onTaskEvent
-	m.tasksMu.Unlock()
+	if promoted {
+		m.tasksMu.Lock()
+		if m.tasks[sessionID] == nil {
+			m.tasks[sessionID] = make(map[string]*taskHandle)
+		}
+		m.tasks[sessionID][taskID] = h
+		cb := m.onTaskEvent
+		m.tasksMu.Unlock()
 
-	if cb != nil {
-		cb(TaskEvent{
-			SessionID: p.SessionID,
-			UserID:    userID,
-			Kind:      "task_updated",
-			Task:      h.snapshot(512),
-		})
+		if cb != nil {
+			cb(TaskEvent{
+				SessionID: sessionID,
+				UserID:    userID,
+				Kind:      "task_updated",
+				Task:      h.snapshot(512),
+			})
+		}
 	}
 
 	go m.watchTask(h)
+	return h, nil
+}
 
+func (m *Manager) taskStart(ctx context.Context, userID, containerID, workspace string, p protocol.ManageTaskParams) (string, error) {
+	if strings.TrimSpace(p.Command) == "" {
+		return "", errors.New("command is required for manage_task action=start")
+	}
+	workdir := ResolvePOSIXPath(workspace, p.Cwd)
+	h, err := m.startTaskExec(ctx, userID, containerID, workdir, p.SessionID, p.Command, true)
+	if err != nil {
+		return "", err
+	}
 	snap := h.snapshot(0)
 	b, _ := json.MarshalIndent(snap, "", "  ")
 	return string(b), nil
@@ -331,6 +344,7 @@ func (m *Manager) watchTask(h *taskHandle) {
 
 	now := time.Now().UTC()
 	h.mu.Lock()
+	h.reaped = true
 	h.endedAt = &now
 	if err == nil {
 		code := inspect.ExitCode
@@ -341,24 +355,26 @@ func (m *Manager) watchTask(h *taskHandle) {
 	} else {
 		h.state = "exited"
 	}
-	suppress := h.suppressExit
 	h.mu.Unlock()
 
-	if suppress {
-		return
+	h.eventMu.Lock()
+	h.mu.Lock()
+	shouldEmit := h.promoted && !h.suppressExit
+	h.mu.Unlock()
+	if shouldEmit {
+		m.tasksMu.Lock()
+		cb := m.onTaskEvent
+		m.tasksMu.Unlock()
+		if cb != nil {
+			cb(TaskEvent{
+				SessionID: h.sessionID,
+				UserID:    h.userID,
+				Kind:      "task_exited",
+				Task:      h.snapshot(2048),
+			})
+		}
 	}
-
-	m.tasksMu.Lock()
-	cb := m.onTaskEvent
-	m.tasksMu.Unlock()
-	if cb != nil {
-		cb(TaskEvent{
-			SessionID: h.sessionID,
-			UserID:    h.userID,
-			Kind:      "task_exited",
-			Task:      h.snapshot(2048),
-		})
-	}
+	h.eventMu.Unlock()
 }
 
 func (m *Manager) getTaskHandle(sessionID, taskID string) (*taskHandle, error) {

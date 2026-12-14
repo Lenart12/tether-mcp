@@ -601,7 +601,7 @@ func (b *Broker) runWorkspaceSetup(ctx context.Context, userID string, sess *pro
 	if !sess.Persistent {
 		return ""
 	}
-	out, err := b.sandbox.RunCommand(ctx, sess.ContainerID, sess.Workspace, protocol.RunCommandParams{SessionID: sess.ID, Command: "test -f " + workspaceSetupScript})
+	out, err := b.sandbox.RunCommand(ctx, userID, sess.ContainerID, sess.Workspace, protocol.RunCommandParams{SessionID: sess.ID, Command: "test -f " + workspaceSetupScript})
 	if err != nil || !strings.Contains(out, "exit=0") {
 		return ""
 	}
@@ -692,7 +692,7 @@ func (b *Broker) RunCommand(ctx context.Context, userID string, p protocol.RunCo
 	}
 	switch sess.TargetKind {
 	case protocol.TargetSandbox:
-		return b.sandbox.RunCommand(ctx, sess.ContainerID, sess.Workspace, p)
+		return b.sandbox.RunCommand(ctx, userID, sess.ContainerID, sess.Workspace, p)
 	case protocol.TargetHost:
 		return b.callHostTool(ctx, sess.Target, sess.ID, sess.Workspace, "run_command", p)
 	default:

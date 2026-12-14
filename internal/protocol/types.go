@@ -138,6 +138,49 @@ type RunCommandParams struct {
 	Timeout   int    `json:"timeout,omitempty"`
 }
 
+const (
+	DefaultRunCommandWait = 30 * time.Second
+	MaxRunCommandWait     = 45 * time.Second
+)
+
+// ClampRunCommandWait returns the blocking wait window before run_command promotes
+// a still-running command into a background task (default 30s, max 45s to stay under
+// the ~60s MCP client call deadline).
+func ClampRunCommandWait(timeoutSec int) time.Duration {
+	if timeoutSec <= 0 {
+		return DefaultRunCommandWait
+	}
+	d := time.Duration(timeoutSec) * time.Second
+	if d > MaxRunCommandWait {
+		return MaxRunCommandWait
+	}
+	return d
+}
+
+// FormatPromotedCommand formats the run_command response when a long-running command
+// is automatically promoted to a background task.
+func FormatPromotedCommand(task TaskInfo, waited time.Duration) string {
+	elapsed := waited.Round(time.Second)
+	var b strings.Builder
+	fmt.Fprintf(&b, "status=backgrounded task_id=%s cwd=%s elapsed=%s\n", task.ID, task.Cwd, elapsed)
+	fmt.Fprintf(&b, "Still running; promoted to background task. Use manage_task(task_id=%q) to poll, send_input, or stop.", task.ID)
+	if task.Stdout != "" {
+		if task.StdoutTrimmed {
+			fmt.Fprintf(&b, "\n--- stdout (so far, %d bytes, trimmed) ---\n%s", task.StdoutBytes, task.Stdout)
+		} else {
+			fmt.Fprintf(&b, "\n--- stdout (so far, %d bytes) ---\n%s", task.StdoutBytes, task.Stdout)
+		}
+	}
+	if task.Stderr != "" {
+		if task.StderrTrimmed {
+			fmt.Fprintf(&b, "\n--- stderr (so far, %d bytes, trimmed) ---\n%s", task.StderrBytes, task.Stderr)
+		} else {
+			fmt.Fprintf(&b, "\n--- stderr (so far, %d bytes) ---\n%s", task.StderrBytes, task.Stderr)
+		}
+	}
+	return b.String()
+}
+
 // ReadSkillParams are inputs for read_skill.
 type ReadSkillParams struct {
 	SessionID string `json:"session_id"`

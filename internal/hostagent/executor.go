@@ -117,6 +117,7 @@ func (r *ringBuffer) Tail(maxBytes int) (string, int64, bool) {
 
 type localTask struct {
 	mu           sync.Mutex
+	eventMu      sync.Mutex
 	stdinMu      sync.Mutex
 	info         protocol.TaskInfo
 	cmd          *exec.Cmd
@@ -124,7 +125,9 @@ type localTask struct {
 	stdinClosed  bool
 	stopped      bool
 	suppressExit bool
+	promoted     bool
 	reaped       bool
+	waitErr      error
 	stdout       *ringBuffer
 	stderr       *ringBuffer
 	doneCh       chan struct{}
@@ -408,7 +411,11 @@ func (e *Executor) HandleToolRequest(ctx context.Context, req protocol.ToolReque
 		if err := json.Unmarshal(req.Params, &p); err != nil {
 			return "", err
 		}
-		return e.runCommand(ctx, ws, p)
+		sid := strings.TrimSpace(req.SessionID)
+		if sid == "" {
+			sid = strings.TrimSpace(p.SessionID)
+		}
+		return e.runCommand(ctx, sid, ws, p)
 
 	case "read_skill":
 		var p protocol.ReadSkillParams
@@ -646,7 +653,7 @@ func newShellCommand(ctx context.Context, dir, command string) *exec.Cmd {
 	return cmd
 }
 
-func (e *Executor) runCommand(ctx context.Context, ws string, p protocol.RunCommandParams) (string, error) {
+func (e *Executor) runCommand(ctx context.Context, sessionID, ws string, p protocol.RunCommandParams) (string, error) {
 	if strings.TrimSpace(p.Command) == "" {
 		return "", errors.New("command is required")
 	}
@@ -654,55 +661,90 @@ func (e *Executor) runCommand(ctx context.Context, ws string, p protocol.RunComm
 	if strings.TrimSpace(p.Cwd) != "" {
 		cwd = resolveHostPath(ws, p.Cwd)
 	}
-	timeout := time.Duration(p.Timeout) * time.Second
-	if timeout <= 0 {
-		timeout = 30 * time.Second
-	} else if timeout > 5*time.Minute {
-		timeout = 5 * time.Minute
-	}
-	cCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
+	waitDur := protocol.ClampRunCommandWait(p.Timeout)
 
-	cmd := newShellCommand(cCtx, cwd, p.Command)
-	var outBuf, errBuf bytes.Buffer
-	cmd.Stdout = &outBuf
-	cmd.Stderr = &errBuf
-
-	err := cmd.Run()
-	exitCode := 0
-	var nonExitErr error
+	lt, _, err := e.startLocalTask(sessionID, cwd, p.Command, false, 0)
 	if err != nil {
-		if errors.Is(cCtx.Err(), context.DeadlineExceeded) {
-			exitCode = 124
-		} else {
-			var exitErr *exec.ExitError
-			if errors.As(err, &exitErr) {
-				exitCode = exitErr.ExitCode()
-			} else {
-				exitCode = -1
-				nonExitErr = err
-			}
-		}
+		return "", err
 	}
+
+	timer := time.NewTimer(waitDur)
+	defer timer.Stop()
+
+	select {
+	case <-lt.doneCh:
+		return formatCompletedHostCommand(cwd, lt), nil
+
+	case <-ctx.Done():
+		lt.stopProcess(true)
+		return "", ctx.Err()
+
+	case <-timer.C:
+		lt.eventMu.Lock()
+		lt.mu.Lock()
+		if lt.reaped {
+			lt.mu.Unlock()
+			lt.eventMu.Unlock()
+			<-lt.doneCh
+			return formatCompletedHostCommand(cwd, lt), nil
+		}
+		lt.promoted = true
+		lt.mu.Unlock()
+
+		e.mu.Lock()
+		if e.tasks[sessionID] == nil {
+			e.tasks[sessionID] = make(map[string]*localTask)
+		}
+		e.tasks[sessionID][lt.info.ID] = lt
+		e.mu.Unlock()
+
+		snap := lt.snapshot(defaultTailCap)
+		e.emitTaskEvent(protocol.HostTaskEvent{
+			SessionID: sessionID,
+			Kind:      "task_started",
+			Task:      snap,
+		})
+		lt.eventMu.Unlock()
+
+		return spillIfLarge(protocol.FormatPromotedCommand(snap, waitDur), "cmd"), nil
+	}
+}
+
+func formatCompletedHostCommand(cwd string, lt *localTask) string {
+	lt.mu.Lock()
+	exitCode := 0
+	if lt.info.ExitCode != nil {
+		exitCode = *lt.info.ExitCode
+	}
+	nonExitErr := lt.waitErr
+	lt.mu.Unlock()
+
+	outStr, outBytes, outTrim := lt.stdout.Tail(0)
+	errStr, errBytes, errTrim := lt.stderr.Tail(0)
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "cwd=%s exit=%d", cwd, exitCode)
-	if errors.Is(cCtx.Err(), context.DeadlineExceeded) {
-		fmt.Fprintf(&b, " (timed out after %s)", timeout)
+	if len(outStr) > 0 {
+		if outTrim {
+			fmt.Fprintf(&b, "\n--- stdout (trimmed to last 256 KiB; %d bytes total) ---\n%s", outBytes, outStr)
+		} else {
+			fmt.Fprintf(&b, "\n--- stdout ---\n%s", outStr)
+		}
 	}
-	if outBuf.Len() > 0 {
-		fmt.Fprintf(&b, "\n--- stdout ---\n%s", outBuf.String())
-	}
-	if errBuf.Len() > 0 || nonExitErr != nil {
-		fmt.Fprintf(&b, "\n--- stderr ---\n%s", errBuf.String())
+	if len(errStr) > 0 || nonExitErr != nil {
+		if errTrim {
+			fmt.Fprintf(&b, "\n--- stderr (trimmed to last 256 KiB; %d bytes total) ---\n%s", errBytes, errStr)
+		} else {
+			fmt.Fprintf(&b, "\n--- stderr ---\n%s", errStr)
+		}
 		if nonExitErr != nil {
-			if errBuf.Len() > 0 && !strings.HasSuffix(errBuf.String(), "\n") {
+			if len(errStr) > 0 && !strings.HasSuffix(errStr, "\n") {
 				b.WriteByte('\n')
 			}
 			b.WriteString(nonExitErr.Error())
 		}
 	}
-	return spillIfLarge(b.String(), "cmd"), nil
+	return spillIfLarge(b.String(), "cmd")
 }
 
 type hostSkill struct {
@@ -959,6 +1001,110 @@ func (e *Executor) ListSessionTasks(sessionID string) []protocol.TaskInfo {
 	return list
 }
 
+func (e *Executor) startLocalTask(sessionID, cwd, command string, promoted bool, tailCap int) (*localTask, protocol.TaskInfo, error) {
+	taskID := "task_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:10]
+	cmd := newShellCommand(nil, cwd, command)
+
+	stdinPipe, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, protocol.TaskInfo{}, err
+	}
+	stdoutRing := newRingBuffer(ringBufCap)
+	stderrRing := newRingBuffer(ringBufCap)
+	cmd.Stdout = stdoutRing
+	cmd.Stderr = stderrRing
+
+	if err := cmd.Start(); err != nil {
+		_ = stdinPipe.Close()
+		return nil, protocol.TaskInfo{}, err
+	}
+
+	now := time.Now().UTC()
+	lt := &localTask{
+		info: protocol.TaskInfo{
+			ID:        taskID,
+			SessionID: sessionID,
+			Command:   command,
+			Cwd:       cwd,
+			State:     "running",
+			StartedAt: now,
+		},
+		cmd:      cmd,
+		stdin:    stdinPipe,
+		promoted: promoted,
+		stdout:   stdoutRing,
+		stderr:   stderrRing,
+		doneCh:   make(chan struct{}),
+	}
+
+	var startSnap protocol.TaskInfo
+	if promoted {
+		e.mu.Lock()
+		if e.tasks[sessionID] == nil {
+			e.tasks[sessionID] = make(map[string]*localTask)
+		}
+		e.tasks[sessionID][taskID] = lt
+		e.mu.Unlock()
+
+		startSnap = lt.snapshot(tailCap)
+		e.emitTaskEvent(protocol.HostTaskEvent{
+			SessionID: sessionID,
+			Kind:      "task_started",
+			Task:      startSnap,
+		})
+	}
+
+	go func() {
+		defer close(lt.doneCh)
+		waitErr := cmd.Wait()
+		lt.closeStdin()
+		ended := time.Now().UTC()
+
+		lt.mu.Lock()
+		lt.reaped = true
+		if lt.info.EndedAt == nil {
+			lt.info.EndedAt = &ended
+		}
+		if !lt.stopped {
+			if waitErr != nil {
+				var ee *exec.ExitError
+				if errors.As(waitErr, &ee) {
+					code := ee.ExitCode()
+					lt.info.ExitCode = &code
+					lt.info.State = "exited"
+				} else {
+					code := -1
+					lt.info.ExitCode = &code
+					lt.info.State = "failed"
+					lt.waitErr = waitErr
+				}
+			} else {
+				code := 0
+				lt.info.ExitCode = &code
+				lt.info.State = "exited"
+			}
+		} else {
+			lt.info.State = "stopped"
+		}
+		lt.mu.Unlock()
+
+		lt.eventMu.Lock()
+		lt.mu.Lock()
+		shouldEmit := lt.promoted && !lt.suppressExit
+		lt.mu.Unlock()
+		if shouldEmit {
+			e.emitTaskEvent(protocol.HostTaskEvent{
+				SessionID: sessionID,
+				Kind:      "task_exited",
+				Task:      lt.snapshot(2048),
+			})
+		}
+		lt.eventMu.Unlock()
+	}()
+
+	return lt, startSnap, nil
+}
+
 func (e *Executor) manageTask(ctx context.Context, sessionID, ws string, p protocol.ManageTaskParams) (string, error) {
 	tailCap := p.TailBytes
 	if tailCap <= 0 {
@@ -977,96 +1123,10 @@ func (e *Executor) manageTask(ctx context.Context, sessionID, ws string, p proto
 		if strings.TrimSpace(p.Cwd) != "" {
 			cwd = resolveHostPath(ws, p.Cwd)
 		}
-		taskID := "task_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:10]
-		cmd := newShellCommand(nil, cwd, p.Command)
-
-		stdinPipe, err := cmd.StdinPipe()
+		_, startSnap, err := e.startLocalTask(sessionID, cwd, p.Command, true, tailCap)
 		if err != nil {
 			return "", err
 		}
-		stdoutRing := newRingBuffer(ringBufCap)
-		stderrRing := newRingBuffer(ringBufCap)
-		cmd.Stdout = stdoutRing
-		cmd.Stderr = stderrRing
-
-		if err := cmd.Start(); err != nil {
-			_ = stdinPipe.Close()
-			return "", err
-		}
-
-		now := time.Now().UTC()
-		lt := &localTask{
-			info: protocol.TaskInfo{
-				ID:        taskID,
-				SessionID: sessionID,
-				Command:   p.Command,
-				Cwd:       cwd,
-				State:     "running",
-				StartedAt: now,
-			},
-			cmd:    cmd,
-			stdin:  stdinPipe,
-			stdout: stdoutRing,
-			stderr: stderrRing,
-			doneCh: make(chan struct{}),
-		}
-
-		e.mu.Lock()
-		if e.tasks[sessionID] == nil {
-			e.tasks[sessionID] = make(map[string]*localTask)
-		}
-		e.tasks[sessionID][taskID] = lt
-		e.mu.Unlock()
-
-		startSnap := lt.snapshot(tailCap)
-		e.emitTaskEvent(protocol.HostTaskEvent{
-			SessionID: sessionID,
-			Kind:      "task_started",
-			Task:      startSnap,
-		})
-
-		go func() {
-			defer close(lt.doneCh)
-			waitErr := cmd.Wait()
-			lt.closeStdin()
-			ended := time.Now().UTC()
-
-			lt.mu.Lock()
-			lt.reaped = true
-			if lt.info.EndedAt == nil {
-				lt.info.EndedAt = &ended
-			}
-			if !lt.stopped {
-				if waitErr != nil {
-					var ee *exec.ExitError
-					if errors.As(waitErr, &ee) {
-						code := ee.ExitCode()
-						lt.info.ExitCode = &code
-						lt.info.State = "exited"
-					} else {
-						code := -1
-						lt.info.ExitCode = &code
-						lt.info.State = "failed"
-					}
-				} else {
-					code := 0
-					lt.info.ExitCode = &code
-					lt.info.State = "exited"
-				}
-			} else {
-				lt.info.State = "stopped"
-			}
-			suppress := lt.suppressExit
-			lt.mu.Unlock()
-
-			if !suppress {
-				e.emitTaskEvent(protocol.HostTaskEvent{
-					SessionID: sessionID,
-					Kind:      "task_exited",
-					Task:      lt.snapshot(2048),
-				})
-			}
-		}()
 
 		raw, _ := json.MarshalIndent(startSnap, "", "  ")
 		return string(raw), nil

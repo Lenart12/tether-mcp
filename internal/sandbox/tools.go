@@ -125,26 +125,92 @@ func (m *Manager) EditFile(ctx context.Context, containerID, workspace string, p
 	return m.spillIfLarge(ctx, containerID, fmt.Sprintf("Updated %s (%d replacement(s)).\n%s", target, replaced, diff), "diff")
 }
 
-// RunCommand executes a shell command inside the sandbox with timeout and 10 KiB spill-to-disk.
-func (m *Manager) RunCommand(ctx context.Context, containerID, workspace string, p protocol.RunCommandParams) (string, error) {
+// RunCommand executes a shell command inside the sandbox. If it does not finish within the
+// blocking wait window (default 30s, max 45s), it is automatically promoted to a background task.
+func (m *Manager) RunCommand(ctx context.Context, userID, containerID, workspace string, p protocol.RunCommandParams) (string, error) {
 	if strings.TrimSpace(p.Command) == "" {
 		return "", errors.New("command is required")
 	}
 	workdir := ResolvePOSIXPath(workspace, p.Cwd)
-	timeoutSec := p.Timeout
-	if timeoutSec <= 0 {
-		timeoutSec = 30
-	}
-	if timeoutSec > 300 {
-		timeoutSec = 300
-	}
+	waitDur := protocol.ClampRunCommandWait(p.Timeout)
 
-	stdout, stderr, exitCode, err := m.execShell(ctx, containerID, workdir, p.Command, time.Duration(timeoutSec)*time.Second)
+	h, err := m.startTaskExec(ctx, userID, containerID, workdir, p.SessionID, p.Command, false)
 	if err != nil {
 		return "", err
 	}
-	combined := fmt.Sprintf("cwd=%s\nexit=%d\n--- stdout ---\n%s\n--- stderr ---\n%s", workdir, exitCode, stdout, stderr)
-	return m.spillIfLarge(ctx, containerID, combined, "cmd")
+
+	timer := time.NewTimer(waitDur)
+	defer timer.Stop()
+
+	select {
+	case <-h.doneCh:
+		return m.formatCompletedSandboxCommand(ctx, containerID, workdir, h)
+
+	case <-ctx.Done():
+		stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = m.stopTaskHandle(stopCtx, h, true)
+		return "", ctx.Err()
+
+	case <-timer.C:
+		h.eventMu.Lock()
+		h.mu.Lock()
+		if h.reaped {
+			h.mu.Unlock()
+			h.eventMu.Unlock()
+			<-h.doneCh
+			return m.formatCompletedSandboxCommand(ctx, containerID, workdir, h)
+		}
+		h.promoted = true
+		h.mu.Unlock()
+
+		m.tasksMu.Lock()
+		if m.tasks[p.SessionID] == nil {
+			m.tasks[p.SessionID] = make(map[string]*taskHandle)
+		}
+		m.tasks[p.SessionID][h.id] = h
+		cb := m.onTaskEvent
+		m.tasksMu.Unlock()
+
+		snap := h.snapshot(defaultPollTail)
+		if cb != nil {
+			cb(TaskEvent{
+				SessionID: p.SessionID,
+				UserID:    userID,
+				Kind:      "task_updated",
+				Task:      h.snapshot(512),
+			})
+		}
+		h.eventMu.Unlock()
+
+		return m.spillIfLarge(ctx, containerID, protocol.FormatPromotedCommand(snap, waitDur), "cmd")
+	}
+}
+
+func (m *Manager) formatCompletedSandboxCommand(ctx context.Context, containerID, workdir string, h *taskHandle) (string, error) {
+	h.mu.Lock()
+	exitCode := -1
+	if h.exitCode != nil {
+		exitCode = *h.exitCode
+	}
+	h.mu.Unlock()
+
+	stdout, outBytes, outTrim := h.stdout.Tail(0)
+	stderr, errBytes, errTrim := h.stderr.Tail(0)
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "cwd=%s\nexit=%d", workdir, exitCode)
+	if outTrim {
+		fmt.Fprintf(&b, "\n--- stdout (trimmed to last 256 KiB; %d bytes total) ---\n%s", outBytes, stdout)
+	} else {
+		fmt.Fprintf(&b, "\n--- stdout ---\n%s", stdout)
+	}
+	if errTrim {
+		fmt.Fprintf(&b, "\n--- stderr (trimmed to last 256 KiB; %d bytes total) ---\n%s", errBytes, stderr)
+	} else {
+		fmt.Fprintf(&b, "\n--- stderr ---\n%s", stderr)
+	}
+	return m.spillIfLarge(ctx, containerID, b.String(), "cmd")
 }
 
 // ReadSkill loads the full SKILL.md and sibling resource listing for a named skill inside the sandbox.

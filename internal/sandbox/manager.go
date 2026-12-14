@@ -64,7 +64,7 @@ type Runtime interface {
 	ViewFile(ctx context.Context, containerID, workspace string, p protocol.ViewFileParams) (string, error)
 	CreateFile(ctx context.Context, containerID, workspace string, p protocol.CreateFileParams) (string, error)
 	EditFile(ctx context.Context, containerID, workspace string, p protocol.EditFileParams) (string, error)
-	RunCommand(ctx context.Context, containerID, workspace string, p protocol.RunCommandParams) (string, error)
+	RunCommand(ctx context.Context, userID, containerID, workspace string, p protocol.RunCommandParams) (string, error)
 	ReadSkill(ctx context.Context, containerID, workspace, name string) (string, error)
 	ManageTask(ctx context.Context, userID, containerID, workspace string, p protocol.ManageTaskParams) (string, error)
 	ListSessionTasks(sessionID string) []protocol.TaskInfo

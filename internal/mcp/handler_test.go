@@ -36,7 +36,7 @@ func (stubRuntime) CreateFile(_ context.Context, _, _ string, p protocol.CreateF
 func (stubRuntime) EditFile(_ context.Context, _, _ string, p protocol.EditFileParams) (string, error) {
 	return "Edited " + p.Path, nil
 }
-func (stubRuntime) RunCommand(_ context.Context, _, _ string, p protocol.RunCommandParams) (string, error) {
+func (stubRuntime) RunCommand(_ context.Context, _, _, _ string, p protocol.RunCommandParams) (string, error) {
 	return "exit=0\n" + p.Command, nil
 }
 func (stubRuntime) ReadSkill(_ context.Context, _, _, name string) (string, error) {

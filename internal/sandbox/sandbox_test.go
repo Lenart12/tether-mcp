@@ -60,7 +60,7 @@ func (f *fakeRuntime) CreateFile(context.Context, string, string, protocol.Creat
 func (f *fakeRuntime) EditFile(context.Context, string, string, protocol.EditFileParams) (string, error) {
 	return "", nil
 }
-func (f *fakeRuntime) RunCommand(context.Context, string, string, protocol.RunCommandParams) (string, error) {
+func (f *fakeRuntime) RunCommand(context.Context, string, string, string, protocol.RunCommandParams) (string, error) {
 	return "", nil
 }
 func (f *fakeRuntime) ReadSkill(context.Context, string, string, string) (string, error) {
@@ -212,11 +212,36 @@ func TestDockerSandboxIntegration(t *testing.T) {
 	}
 
 	// 4. run_command including >10 KiB spill-to-disk
-	cmdOut, err := mgr.RunCommand(ctx, res.ContainerID, res.Workspace, protocol.RunCommandParams{
-		Command: `python3 -c "print('X' * 15000)" 2>/dev/null || head -c 15000 /dev/zero | tr '\0' 'X'`,
+	cmdOut, err := mgr.RunCommand(ctx, "u1", res.ContainerID, res.Workspace, protocol.RunCommandParams{
+		SessionID: "sess_cmd",
+		Command:   `python3 -c "print('X' * 15000)" 2>/dev/null || head -c 15000 /dev/zero | tr '\0' 'X'`,
 	})
 	if err != nil || !strings.Contains(cmdOut, "TRUNCATED:") || !strings.Contains(cmdOut, SpillDir) {
 		t.Fatalf("expected spilled run_command output, got err=%v out=%s", err, cmdOut)
+	}
+	if len(mgr.ListSessionTasks("sess_cmd")) != 0 {
+		t.Fatalf("fast run_command should not register a background task")
+	}
+
+	// 4b. long-running run_command auto-promotes to a background task
+	promoOut, err := mgr.RunCommand(ctx, "u1", res.ContainerID, res.Workspace, protocol.RunCommandParams{
+		SessionID: "sess_promo",
+		Command:   `echo promo-started; sleep 30`,
+		Timeout:   1,
+	})
+	if err != nil || !strings.Contains(promoOut, "status=backgrounded") || !strings.Contains(promoOut, "promo-started") {
+		t.Fatalf("expected promoted run_command output, got err=%v out=%s", err, promoOut)
+	}
+	promoTasks := mgr.ListSessionTasks("sess_promo")
+	if len(promoTasks) != 1 || promoTasks[0].State != "running" {
+		t.Fatalf("expected 1 running promoted task, got %+v", promoTasks)
+	}
+	if _, err := mgr.ManageTask(ctx, "u1", res.ContainerID, res.Workspace, protocol.ManageTaskParams{
+		SessionID: "sess_promo",
+		Action:    "stop",
+		TaskID:    promoTasks[0].ID,
+	}); err != nil {
+		t.Fatalf("stop promoted task: %v", err)
 	}
 
 	// 5. manage_task: start interactive task -> send_input -> poll -> task_exited event callback

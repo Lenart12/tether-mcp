@@ -99,15 +99,25 @@ func TestExecutorTaskConcurrencyTimeoutUTF8AndParity(t *testing.T) {
 		t.Fatalf("expected +x bit preserved after edit_file, got mode=%v err=%v", info.Mode(), err)
 	}
 
-	// 4. run_command timeout with backgrounded child returns promptly with exit=124.
+	// 4. Long-running run_command auto-promotes to a background task instead of timing out.
 	start := time.Now()
-	out, err := exec.runCommand(ctx, ws, protocol.RunCommandParams{
-		Command: "sleep 30 & echo started",
+	out, err := exec.runCommand(ctx, "sess_promo", ws, protocol.RunCommandParams{
+		Command: "echo started; sleep 30",
 		Timeout: 1,
 	})
 	elapsed := time.Since(start)
-	if err != nil || elapsed > 5*time.Second || !strings.Contains(out, "exit=124") {
-		t.Fatalf("expected prompt exit=124 timeout, elapsed=%s err=%v out=%q", elapsed, err, out)
+	if err != nil || elapsed > 5*time.Second || !strings.Contains(out, "status=backgrounded") || !strings.Contains(out, "started") {
+		t.Fatalf("expected prompt auto-promotion, elapsed=%s err=%v out=%q", elapsed, err, out)
+	}
+	promoTasks := exec.ListSessionTasks("sess_promo")
+	if len(promoTasks) != 1 || promoTasks[0].State != "running" {
+		t.Fatalf("expected 1 running promoted task, got %+v", promoTasks)
+	}
+	if _, err := exec.manageTask(ctx, "sess_promo", ws, protocol.ManageTaskParams{
+		Action: "stop",
+		TaskID: promoTasks[0].ID,
+	}); err != nil {
+		t.Fatalf("stop promoted task: %v", err)
 	}
 
 	// 5. Concurrent manage_task start/poll/list/send_input/stop under -race.
@@ -198,5 +208,105 @@ func TestAntigravityProjectsSync(t *testing.T) {
 	}
 	if _, err := os.Stat(wantPath); err != nil {
 		t.Fatalf("expected local project directory preserved on disk: %v", err)
+	}
+}
+
+func TestRunCommandAutoPromotion(t *testing.T) {
+	ws := t.TempDir()
+	ctx := context.Background()
+
+	var evMu sync.Mutex
+	var events []protocol.HostTaskEvent
+	exitCh := make(chan protocol.HostTaskEvent, 4)
+
+	exec := NewExecutor(func(ev protocol.HostTaskEvent) {
+		evMu.Lock()
+		events = append(events, ev)
+		evMu.Unlock()
+		if ev.Kind == "task_exited" {
+			exitCh <- ev
+		}
+	})
+	t.Cleanup(exec.StopAllTasks)
+
+	// 1. Fast command finishes inline with zero task registration or events.
+	out, err := exec.runCommand(ctx, "sess_fast", ws, protocol.RunCommandParams{
+		Command: "echo fast-ok",
+		Timeout: 5,
+	})
+	if err != nil || !strings.Contains(out, "exit=0") || !strings.Contains(out, "fast-ok") {
+		t.Fatalf("fast run_command failed: err=%v out=%q", err, out)
+	}
+	if tasks := exec.ListSessionTasks("sess_fast"); len(tasks) != 0 {
+		t.Fatalf("expected no tasks for fast command, got %+v", tasks)
+	}
+	evMu.Lock()
+	evCount := len(events)
+	evMu.Unlock()
+	if evCount != 0 {
+		t.Fatalf("expected 0 events for fast command, got %d", evCount)
+	}
+
+	// 2. Slow interactive command promotes on timeout, preserves stdout, accepts stdin, and emits task_started -> task_exited.
+	promoOut, err := exec.runCommand(ctx, "sess_interactive", ws, protocol.RunCommandParams{
+		Command: `echo ready; read line; echo "GOT:$line"`,
+		Timeout: 1,
+	})
+	if err != nil || !strings.Contains(promoOut, "status=backgrounded") || !strings.Contains(promoOut, "ready") {
+		t.Fatalf("expected promoted output with initial stdout, err=%v out=%q", err, promoOut)
+	}
+
+	tasks := exec.ListSessionTasks("sess_interactive")
+	if len(tasks) != 1 || tasks[0].State != "running" {
+		t.Fatalf("expected 1 running task after promotion, got %+v", tasks)
+	}
+	taskID := tasks[0].ID
+	if !strings.Contains(promoOut, "task_id="+taskID) {
+		t.Fatalf("expected task_id=%s in promoted output, got %q", taskID, promoOut)
+	}
+
+	if _, err := exec.manageTask(ctx, "sess_interactive", ws, protocol.ManageTaskParams{
+		Action: "send_input",
+		TaskID: taskID,
+		Input:  "hello-promoted\n",
+	}); err != nil {
+		t.Fatalf("send_input to promoted task: %v", err)
+	}
+
+	select {
+	case ev := <-exitCh:
+		if ev.Task.ID != taskID || ev.Task.State != "exited" || !strings.Contains(ev.Task.Stdout, "GOT:hello-promoted") {
+			t.Fatalf("unexpected task_exited event: %+v", ev.Task)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for promoted task_exited event")
+	}
+
+	evMu.Lock()
+	if len(events) != 2 || events[0].Kind != "task_started" || events[1].Kind != "task_exited" {
+		t.Fatalf("expected [task_started, task_exited], got %+v", events)
+	}
+	evMu.Unlock()
+
+	pollOut, err := exec.manageTask(ctx, "sess_interactive", ws, protocol.ManageTaskParams{
+		Action: "poll",
+		TaskID: taskID,
+	})
+	if err != nil || !strings.Contains(pollOut, "GOT:hello-promoted") || !strings.Contains(pollOut, `"state": "exited"`) {
+		t.Fatalf("unexpected poll output: err=%v out=%q", err, pollOut)
+	}
+
+	// 3. Context cancellation before wait window expires stops process without promoting.
+	cancelCtx, cancel := context.WithTimeout(ctx, 150*time.Millisecond)
+	defer cancel()
+	_, err = exec.runCommand(cancelCtx, "sess_cancel", ws, protocol.RunCommandParams{
+		Command: "sleep 30",
+		Timeout: 5,
+	})
+	if err == nil {
+		t.Fatalf("expected error on cancelled context")
+	}
+	if tasks := exec.ListSessionTasks("sess_cancel"); len(tasks) != 0 {
+		t.Fatalf("expected no promoted tasks after context cancel, got %+v", tasks)
 	}
 }

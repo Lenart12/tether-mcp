@@ -68,7 +68,7 @@ func (m *mockSandbox) EditFile(_ context.Context, _, _ string, p protocol.EditFi
 	return "Updated " + p.Path, nil
 }
 
-func (m *mockSandbox) RunCommand(_ context.Context, _, _ string, p protocol.RunCommandParams) (string, error) {
+func (m *mockSandbox) RunCommand(_ context.Context, _, _, _ string, p protocol.RunCommandParams) (string, error) {
 	return "exit=0\n" + p.Command, nil
 }
 
