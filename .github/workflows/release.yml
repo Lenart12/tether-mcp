@@ -87,7 +87,7 @@ jobs:
             libwebkit2gtk-4.1-dev \
             libayatana-appindicator3-dev \
             pkg-config \
-            msitools \
+            wixl \
             zip \
             file
           go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.49.2
