@@ -54,7 +54,7 @@ func sessionGuide(kind protocol.TargetKind) []string {
 		"Pass this session_id on every tool call.",
 		"Follow the returned rules. When a task matches an entry in skills, load it with read_skill before acting.",
 		"Read files with view_file (use start_line/end_line on large files) before editing. Make changes with create_file and edit_file so the user sees reviewable diffs in Tether.",
-		"run_command is for quick blocking commands and times out on slow ones (exit=124). Use manage_task(action=\"start\") for servers, watchers, and anything over ~20-30s, then poll, send_input, or stop it.",
+		"run_command is for quick blocking commands under ~45s (the MCP client enforces a ~60s per-call deadline, and slow commands can time out with exit=124 without stopping host processes). Use manage_task(action=\"start\") for servers, watchers, or anything over ~45s, then poll, send_input, or stop it.",
 		"Inline output over 10 KiB is cut and the full text is saved under /tmp/tether-spill/; read slices of it with view_file. Background tasks keep the last 256 KiB per stream.",
 		"Gemini limits tool calls per reply: batch related shell commands into one run_command and group edits.",
 		"User notes and background task exits are appended to your next tool response under Queued Session Events. You can't be woken while idle, so when the user says there are updates, call check_events.",
