@@ -146,6 +146,9 @@ func TestOAuth21FullFlowWithMockGoogleOIDC(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 consent page, got %d body=%s", rec.Code, rec.Body.String())
 	}
+	if csp := rec.Header().Get("Content-Security-Policy"); strings.Contains(csp, "form-action") || !strings.Contains(csp, "base-uri 'none'") {
+		t.Fatalf("unexpected consent CSP %q", csp)
+	}
 	consentBody := rec.Body.String()
 	consentToken := extractHiddenInput(t, consentBody, "consent_token")
 	csrfToken := extractHiddenInput(t, consentBody, "csrf_token")
