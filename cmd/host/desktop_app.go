@@ -231,7 +231,8 @@ func runDesktopUI(appCtx context.Context, appCancel context.CancelFunc, client *
 	eff := cfgMgr.Effective()
 
 	// Wayland shells take the window icon only from a .desktop file matching the app id.
-	if runtime.GOOS == "linux" {
+	// Skip when a system package already installed /usr/share/applications/tether-host.desktop.
+	if runtime.GOOS == "linux" && !hasSystemDesktopShortcut() {
 		if _, err := installDesktopShortcut(); err != nil {
 			logger.Warn("desktop shortcut install failed", "err", err)
 		}
@@ -458,6 +459,23 @@ func (t *trayController) UpdateStatus(snap hostagent.HostStatusSnapshot) {
 	setCheck(mAlw, snap.SleepMode == hostagent.SleepModeAlways)
 }
 
+func hasSystemDesktopShortcut() bool {
+	if version.IsDev() {
+		return false
+	}
+	if _, err := os.Stat("/usr/share/applications/tether-host.desktop"); err != nil {
+		return false
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return false
+	}
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = resolved
+	}
+	return exe == "/usr/bin/tether-host" || exe == "/usr/local/bin/tether-host"
+}
+
 // installDesktopShortcut writes a Freedesktop .desktop entry and PNG app icons on Linux.
 func installDesktopShortcut() (string, error) {
 	if runtime.GOOS != "linux" {
@@ -496,7 +514,16 @@ func installDesktopShortcut() (string, error) {
 	if err := os.MkdirAll(appDir, 0o755); err != nil {
 		return "", err
 	}
-	desktopPath := filepath.Join(appDir, "tether-host.desktop")
+
+	desktopFile := "tether-host.desktop"
+	appName := "Tether"
+	genericName := "Tether desktop app"
+	if version.IsDev() {
+		desktopFile = "tether-host-dev.desktop"
+		appName = "Tether (dev)"
+		genericName = "Tether desktop app (dev)"
+	}
+	desktopPath := filepath.Join(appDir, desktopFile)
 
 	execQuoted := exe
 	if strings.ContainsAny(exe, " \t\"'\\") {
@@ -505,16 +532,16 @@ func installDesktopShortcut() (string, error) {
 	entry := fmt.Sprintf(`[Desktop Entry]
 Type=Application
 Version=1.0
-Name=Tether
-GenericName=Tether desktop app
-Comment=Let Gemini work on this computer through Tether
+Name=%s
+GenericName=%s
+Comment=Let AI assistants work on this computer through Tether
 Exec=%s
 Icon=tether-host
 Terminal=false
 Categories=Development;Utility;
 StartupNotify=true
 StartupWMClass=tether-host
-`, execQuoted)
+`, appName, genericName, execQuoted)
 
 	if err := os.WriteFile(desktopPath, []byte(entry), 0o644); err != nil {
 		return "", err

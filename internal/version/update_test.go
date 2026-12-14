@@ -31,6 +31,27 @@ func TestIsNewer(t *testing.T) {
 	}
 }
 
+func TestIsDevVersion(t *testing.T) {
+	cases := []struct {
+		v    string
+		want bool
+	}{
+		{"dev", true},
+		{"", true},
+		{"a1b2c3d", true},
+		{"v0.1.3-dirty", true},
+		{"v0.1.3-2-g4a44dbf", true},
+		{"v0.1.3-2-g4a44dbf-dirty", true},
+		{"v0.1.3", false},
+		{"v1.2.3-rc.1", false},
+	}
+	for _, tc := range cases {
+		if got := isDevVersion(tc.v); got != tc.want {
+			t.Errorf("isDevVersion(%q) = %v, want %v", tc.v, got, tc.want)
+		}
+	}
+}
+
 func TestCheckerCachingAndETag(t *testing.T) {
 	var hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
