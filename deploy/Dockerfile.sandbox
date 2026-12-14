@@ -1,0 +1,37 @@
+FROM debian:bookworm-slim
+
+ARG VERSION=dev
+ARG COMMIT=none
+
+LABEL org.opencontainers.image.title="tether-sandbox" \
+      org.opencontainers.image.description="Default container image for Tether cloud workspaces and ephemeral sandboxes" \
+      org.opencontainers.image.source="https://github.com/Lenart12/tether-mcp" \
+      org.opencontainers.image.licenses="AGPL-3.0-only" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${COMMIT}"
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    HOME=/root \
+    LANG=C.UTF-8
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    bash \
+    ca-certificates \
+    curl \
+    fd-find \
+    git \
+    jq \
+    openssh-client \
+    python3 \
+    python3-pip \
+    python3-venv \
+    ripgrep \
+    unzip \
+    vim-tiny \
+    && ln -sf /usr/bin/fdfind /usr/local/bin/fd \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN mkdir -p /workspace /tmp/tether-spill /root/.agents/skills /root/.gemini/skills /root/.gemini/config/rules /root/.gemini/config/plugins
+
+WORKDIR /workspace
+CMD ["sleep", "infinity"]

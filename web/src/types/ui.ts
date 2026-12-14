@@ -1,0 +1,27 @@
+import type { ToolCallLog } from "../api";
+
+export type ViewMode = "session" | "handoffs" | "machines" | "workspaces" | "settings";
+
+export type Theme = "system" | "dark" | "light";
+
+export interface DiffFile {
+  path: string;
+  added: number;
+  removed: number;
+  diffText: string;
+}
+
+export interface SplitTab {
+  id: string;
+  kind: "review" | "diff" | "file";
+  title: string;
+  path?: string;
+  diffText?: string;
+  content?: string;
+  loading?: boolean;
+}
+
+export type StreamBlock =
+  | { kind: "work_group"; id: string; calls: ToolCallLog[]; totalMs: number }
+  | { kind: "notify"; id: string; message: string; level: string; paths: string[]; blocked: boolean }
+  | { kind: "handoff"; id: string; handoffId: string };

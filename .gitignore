@@ -1,0 +1,30 @@
+# Binaries & build outputs
+/bin/
+/dist/
+tether-broker
+tether-host
+tether-host.exe
+
+# Data & local state
+/data/
+/data.bak-*/
+*.db
+*.db-shm
+*.db-wal
+
+# Environment & host identity
+.env
+.env.*
+!.env.example
+identity.json
+
+# Node / Web
+web/node_modules/
+web/dist/*
+!web/dist/.gitkeep
+
+# OS / IDE
+.DS_Store
+.idea/
+.vscode/
+*.swp

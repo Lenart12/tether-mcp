@@ -1,0 +1,965 @@
+package broker
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/Lenart12/tether-mcp/internal/auth"
+	"github.com/Lenart12/tether-mcp/internal/protocol"
+	"github.com/Lenart12/tether-mcp/internal/sandbox"
+	"github.com/Lenart12/tether-mcp/internal/store"
+)
+
+// TargetUnavailableError is returned when init_workspace is called with an unknown or offline target.
+// It always carries the live target list so the caller can recover in one turn.
+type TargetUnavailableError struct {
+	Target  string                `json:"target"`
+	Reason  string                `json:"reason"`
+	Targets []protocol.TargetInfo `json:"targets"`
+}
+
+func (e *TargetUnavailableError) Error() string {
+	return fmt.Sprintf("target %q unavailable: %s", e.Target, e.Reason)
+}
+
+// Config configures Broker defaults.
+type Config struct {
+	DefaultWorkspace string
+	IdleTTL          time.Duration
+	DataDir          string
+}
+
+// Broker coordinates per-user sessions, target discovery, hard-gated tool dispatch,
+// async tasks, event injection, handoffs, sandboxes, and paired desktop hosts.
+type Broker struct {
+	store   *store.Store
+	sandbox sandbox.Runtime
+	events  *EventHub
+	hosts   *HostHub
+	cfg     Config
+	authMu  sync.RWMutex
+	authSrv *auth.Server
+	// ponytail: one global lock serializes sandbox wake-ups; per-session locks if wakes ever contend.
+	wakeMu sync.Mutex
+}
+
+// New creates a new Broker instance and wires sandbox task lifecycle events into the EventHub.
+func New(st *store.Store, rt sandbox.Runtime, cfg Config) *Broker {
+	if cfg.DefaultWorkspace == "" {
+		cfg.DefaultWorkspace = "/workspace"
+	}
+	if cfg.IdleTTL <= 0 {
+		cfg.IdleTTL = 30 * time.Minute
+	}
+	b := &Broker{
+		store:   st,
+		sandbox: rt,
+		events:  NewEventHub(),
+		cfg:     cfg,
+	}
+	b.hosts = NewHostHub(b)
+	b.events.SetIdleAlertHandler(func(userID, sessionID, title, body string) {
+		b.hosts.PushDesktopNotify(userID, protocol.DesktopNotifyPayload{
+			SessionID: sessionID,
+			Title:     title,
+			Body:      body,
+			Level:     "attention",
+		})
+	})
+	if rt != nil {
+		rt.SetTaskEventHandler(b.HandleTaskEvent)
+	}
+	return b
+}
+
+// Events returns the Broker's EventHub for SSE subscriptions and in-flight tracking.
+func (b *Broker) Events() *EventHub {
+	return b.events
+}
+
+// Hosts returns the Broker's HostHub for /ws/host connections and remote tool dispatch.
+func (b *Broker) Hosts() *HostHub {
+	return b.hosts
+}
+
+// SetAuthServer attaches the embedded auth.Server so HostHub can mint host-bound UI JWTs.
+func (b *Broker) SetAuthServer(authSrv *auth.Server) {
+	b.authMu.Lock()
+	b.authSrv = authSrv
+	b.authMu.Unlock()
+}
+
+func (b *Broker) getAuthServer() *auth.Server {
+	b.authMu.RLock()
+	defer b.authMu.RUnlock()
+	return b.authSrv
+}
+
+// HandleTaskEvent bridges background sandbox task updates/exits into the session event queue and UI stream.
+func (b *Broker) HandleTaskEvent(ev sandbox.TaskEvent) {
+	b.events.Publish(ev.UserID, protocol.UIStreamEvent{
+		Type:      "task_updated",
+		SessionID: ev.SessionID,
+		Payload:   ev.Task,
+		Timestamp: time.Now().UTC(),
+	})
+
+	if ev.Kind == "task_exited" {
+		// Do not enqueue late task_exited events into EventHub if the session has already closed/reaped.
+		if b.store != nil && ev.UserID != "" {
+			if sess, err := b.store.GetSessionForUser(context.Background(), ev.SessionID, ev.UserID); err != nil || sess.State != "active" {
+				return
+			}
+		}
+		exitStr := "unknown"
+		if ev.Task.ExitCode != nil {
+			exitStr = fmt.Sprintf("%d", *ev.Task.ExitCode)
+		}
+		var bodyParts []string
+		bodyParts = append(bodyParts, fmt.Sprintf("task_id: %s", ev.Task.ID), fmt.Sprintf("command: %s", ev.Task.Command))
+		if strings.TrimSpace(ev.Task.Stdout) != "" {
+			bodyParts = append(bodyParts, "stdout tail:\n"+strings.TrimSpace(ev.Task.Stdout))
+		}
+		if strings.TrimSpace(ev.Task.Stderr) != "" {
+			bodyParts = append(bodyParts, "stderr tail:\n"+strings.TrimSpace(ev.Task.Stderr))
+		}
+		b.events.Enqueue(protocol.SessionEvent{
+			SessionID: ev.SessionID,
+			UserID:    ev.UserID,
+			Kind:      "task_exited",
+			Title:     fmt.Sprintf("Background task %s (exit code %s): %s", ev.Task.State, exitStr, truncateRunes(ev.Task.Command, 60)),
+			Body:      strings.Join(bodyParts, "\n"),
+			Meta: map[string]any{
+				"task_id":   ev.Task.ID,
+				"state":     ev.Task.State,
+				"exit_code": ev.Task.ExitCode,
+			},
+		})
+	}
+}
+
+// HandleSessionReaped notifies UI streams when the idle reaper removes a sandbox session.
+func (b *Broker) HandleSessionReaped(sess protocol.SessionInfo) {
+	// A sleeping session keeps its queued events (notes, handoff responses) for when it wakes.
+	if sess.State != "sleeping" {
+		b.events.Clear(sess.ID)
+	}
+	b.events.Publish(sess.UserID, protocol.UIStreamEvent{
+		Type:      "session_updated",
+		SessionID: sess.ID,
+		Payload:   sess,
+		Timestamp: time.Now().UTC(),
+	})
+}
+
+// ListTargets returns "sandbox" plus the user's approved paired hosts, including known workspaces per target.
+func (b *Broker) ListTargets(ctx context.Context, userID string) ([]protocol.TargetInfo, error) {
+	sbxWorkspaces, _ := b.ListUserWorkspaces(userID)
+	targets := []protocol.TargetInfo{
+		{
+			ID:               "sandbox",
+			Name:             "sandbox",
+			Kind:             protocol.TargetSandbox,
+			Online:           true,
+			OS:               "linux",
+			DefaultWorkspace: b.cfg.DefaultWorkspace,
+			Workspaces:       sbxWorkspaces,
+		},
+	}
+
+	hosts, err := b.store.ListApprovedHostsByUser(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	for _, h := range hosts {
+		ws := h.Workspaces
+		if len(ws) == 0 && strings.TrimSpace(h.DefaultWorkspace) != "" {
+			ws = []protocol.WorkspaceInfo{{
+				Name:       filepath.Base(h.DefaultWorkspace),
+				Path:       h.DefaultWorkspace,
+				Persistent: true,
+			}}
+		}
+		online := b.hosts.IsOnline(h.ID)
+		targets = append(targets, protocol.TargetInfo{
+			ID:               h.ID,
+			Name:             h.Name,
+			Kind:             protocol.TargetHost,
+			Online:           online,
+			OS:               h.OS,
+			Arch:             h.Arch,
+			DefaultWorkspace: h.DefaultWorkspace,
+			Workspaces:       ws,
+			LastSeen:         h.LastSeen,
+		})
+	}
+	return targets, nil
+}
+
+// InitWorkspaceResult holds either a DiscoveryResult (when target is empty) or a WorkspaceSnapshot.
+type InitWorkspaceResult struct {
+	Discovery *protocol.DiscoveryResult
+	Snapshot  *protocol.WorkspaceSnapshot
+}
+
+const maxSessionTitleRunes = 60
+
+// InitWorkspace implements the un-gated bootstrap tool: discovery mode, session allocation,
+// or claiming a handoff (which inherits the parent's machine and workspace).
+func (b *Broker) InitWorkspace(ctx context.Context, user *store.User, target, workspace, image, title, handoffID string) (*InitWorkspaceResult, error) {
+	title = strings.TrimSpace(title)
+	handoffID = strings.TrimSpace(handoffID)
+	if handoffID == "" {
+		if strings.TrimSpace(target) != "" && title == "" {
+			return nil, errors.New(`title is required when starting a session: pass a short task title (3-6 words), e.g. title="Fix login redirect"`)
+		}
+		return b.allocateSession(ctx, user, target, workspace, image, truncateRunes(title, maxSessionTitleRunes), "", nil)
+	}
+
+	hof, err := b.store.GetHandoffForUser(ctx, user.ID, handoffID)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, fmt.Errorf("handoff %q was not found or has expired", handoffID)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if hof.Response != "" {
+		return nil, fmt.Errorf("handoff %q is already finished (answered by session %s)", hof.ID, hof.ClaimedSessionID)
+	}
+	parent, err := b.store.GetSessionForUser(ctx, hof.SessionID, user.ID)
+	if err != nil {
+		return nil, fmt.Errorf("load handoff parent session: %w", err)
+	}
+
+	var shared *protocol.SessionInfo
+	switch parent.TargetKind {
+	case protocol.TargetSandbox:
+		target, workspace = "sandbox", parent.WorkspaceName
+		if workspace == "" {
+			workspace = "scratch"
+		}
+		if parent.State == "active" && parent.ContainerID != "" {
+			shared = parent
+		}
+	default:
+		target, workspace = parent.Target, parent.Workspace
+	}
+	if title == "" {
+		title = hof.Title
+	}
+	res, err := b.allocateSession(ctx, user, target, workspace, image, truncateRunes(title, maxSessionTitleRunes), parent.ID, shared)
+	if err != nil {
+		return nil, err
+	}
+	snap := res.Snapshot
+	now := time.Now().UTC()
+	if err := b.store.ClaimHandoff(ctx, hof.ID, snap.SessionID, now); err != nil {
+		return nil, fmt.Errorf("claim handoff: %w", err)
+	}
+	// The handoff follows the latest paste: an earlier chat that claimed it stops here.
+	if prev := hof.ClaimedSessionID; prev != "" {
+		if _, err := b.CloseSession(ctx, user.ID, prev); err != nil {
+			slog.Warn("close previous handoff claimer", "session_id", prev, "err", err)
+		}
+	}
+	hof.ClaimedSessionID, hof.ClaimedAt = snap.SessionID, &now
+	b.publishHandoff(user.ID, *hof)
+
+	snap.Handoff = &protocol.HandoffBrief{ID: hof.ID, Title: hof.Title, Summary: hof.Summary, Instructions: hof.Instructions}
+	if hof.ExpectResponse {
+		snap.Handoff.Respond = fmt.Sprintf("When finished, call create_file(session_id=%q, path=%q, content=<your result in Markdown>). "+
+			"That delivers your result to the parent session and ends this session; the file is not written to the workspace.",
+			snap.SessionID, protocol.HandoffResponseFile)
+	} else if parent.State == "active" {
+		// A continuation replaces the parent chat, so the parent session ends here.
+		if _, err := b.CloseSession(ctx, user.ID, parent.ID); err != nil {
+			slog.Warn("close handoff parent session", "session_id", parent.ID, "err", err)
+		}
+	}
+	return res, nil
+}
+
+func (b *Broker) allocateSession(ctx context.Context, user *store.User, target, workspace, image, title, parentSessionID string, shared *protocol.SessionInfo) (*InitWorkspaceResult, error) {
+	target = strings.TrimSpace(target)
+	targets, err := b.ListTargets(ctx, user.ID)
+	if err != nil {
+		return nil, err
+	}
+
+	// Discovery mode when no target is provided.
+	if target == "" {
+		return &InitWorkspaceResult{
+			Discovery: &protocol.DiscoveryResult{
+				Message: "Select a target and call init_workspace(target=...) to allocate a session_id before calling any other tool.",
+				Targets: targets,
+			},
+		}, nil
+	}
+
+	// Ephemeral Docker sandbox target.
+	if strings.EqualFold(target, "sandbox") {
+		if b.sandbox == nil {
+			return nil, &TargetUnavailableError{
+				Target:  target,
+				Reason:  "sandbox runtime is not available on this broker",
+				Targets: targets,
+			}
+		}
+
+		if !strings.EqualFold(strings.TrimSpace(workspace), "scratch") {
+			// Saved by default: an unnamed session gets its own workspace named after its title.
+			if name := workspaceSlug(workspace); name != "" {
+				workspace = name
+			} else {
+				workspace = b.uniqueWorkspaceName(user.ID, workspaceSlug(title))
+			}
+		}
+		sessionID := "sess_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
+		var spawned *sandbox.SpawnResult
+		if shared != nil {
+			spawned = &sandbox.SpawnResult{
+				ContainerID:   shared.ContainerID,
+				Image:         shared.Image,
+				Workspace:     shared.Workspace,
+				WorkspaceName: shared.WorkspaceName,
+				Persistent:    shared.Persistent,
+			}
+		} else {
+			var err error
+			spawned, err = b.sandbox.Spawn(ctx, sandbox.SpawnOptions{
+				SessionID:           sessionID,
+				UserID:              user.ID,
+				Image:               strings.TrimSpace(image),
+				Workspace:           strings.TrimSpace(workspace),
+				DefaultConfigHostID: user.DefaultConfigHostID,
+			})
+			if err != nil {
+				return nil, fmt.Errorf("spawn sandbox: %w", err)
+			}
+		}
+
+		now := time.Now().UTC()
+		sess := protocol.SessionInfo{
+			ID:              sessionID,
+			ParentSessionID: parentSessionID,
+			Title:           title,
+			UserID:          user.ID,
+			Target:          "sandbox",
+			TargetKind:      protocol.TargetSandbox,
+			Workspace:       spawned.Workspace,
+			WorkspaceName:   spawned.WorkspaceName,
+			Persistent:      spawned.Persistent,
+			ContainerID:     spawned.ContainerID,
+			Image:           spawned.Image,
+			State:           "active",
+			CreatedAt:       now,
+			LastActiveAt:    now,
+		}
+		if err := b.store.CreateSession(ctx, sess); err != nil {
+			if shared == nil {
+				_ = b.sandbox.Remove(context.Background(), spawned.ContainerID)
+			}
+			return nil, fmt.Errorf("persist session: %w", err)
+		}
+
+		b.events.Publish(user.ID, protocol.UIStreamEvent{
+			Type:      "session_updated",
+			SessionID: sessionID,
+			Payload:   sess,
+			Timestamp: now,
+		})
+
+		snap, err := b.sandbox.Snapshot(ctx, spawned.ContainerID, spawned.Workspace)
+		if err != nil {
+			snap = &protocol.WorkspaceSnapshot{
+				Workspace:      spawned.Workspace,
+				DownstreamMCPs: []string{},
+			}
+		}
+		snap.SessionID = sessionID
+		snap.ParentSessionID = parentSessionID
+		snap.Title = title
+		snap.Target = "sandbox"
+		snap.TargetKind = protocol.TargetSandbox
+		snap.WorkspaceName = spawned.WorkspaceName
+		snap.Persistent = spawned.Persistent
+		snap.Image = spawned.Image
+		snap.IdleTTLSeconds = int(b.cfg.IdleTTL.Seconds())
+		if spawned.Persistent {
+			snap.Storage = fmt.Sprintf("Files under %s are saved in workspace %q and kept between sessions. "+
+				"After %s without activity the sandbox sleeps and restarts on the next tool call: installed system packages, files outside %s, and running processes are reset then. "+
+				"Keep dependencies inside the project (.venv, node_modules) or install them from %s/%s, which runs automatically on restart.",
+				spawned.Workspace, spawned.WorkspaceName, b.cfg.IdleTTL, spawned.Workspace, spawned.Workspace, workspaceSetupScript)
+			if shared == nil {
+				if setup := b.runWorkspaceSetup(ctx, user.ID, &sess); setup != "" {
+					snap.Storage += " " + setup
+				}
+			}
+		} else {
+			snap.Storage = fmt.Sprintf("Temporary sandbox: all files are deleted after %s without activity. To keep files, start a session with a workspace name instead.", b.cfg.IdleTTL)
+		}
+		if snap.DownstreamMCPs == nil {
+			snap.DownstreamMCPs = []string{}
+		}
+		snap.Guide = sessionGuide(protocol.TargetSandbox)
+
+		return &InitWorkspaceResult{Snapshot: snap}, nil
+	}
+
+	// Paired local desktop host target (dispatched over live /ws/host tunnel).
+	for _, t := range targets {
+		if t.Kind == protocol.TargetHost && (t.ID == target || strings.EqualFold(t.Name, target)) {
+			if !t.Online || !b.hosts.IsOnline(t.ID) {
+				return nil, &TargetUnavailableError{
+					Target:  target,
+					Reason:  "host is currently offline",
+					Targets: targets,
+				}
+			}
+			sessionID := "sess_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
+			ws := strings.TrimSpace(workspace)
+			if ws == "" {
+				ws = t.DefaultWorkspace
+			} else if !filepath.IsAbs(ws) && !strings.HasPrefix(ws, "~") {
+				for _, known := range t.Workspaces {
+					if strings.EqualFold(known.Name, ws) && known.Path != "" {
+						ws = known.Path
+						break
+					}
+				}
+			}
+			rawSnap, err := b.callHostTool(ctx, t.ID, sessionID, ws, "snapshot", nil)
+			if err != nil {
+				if !b.hosts.IsOnline(t.ID) || strings.Contains(strings.ToLower(err.Error()), "disconnected") || strings.Contains(strings.ToLower(err.Error()), "not connected") {
+					refreshed, _ := b.ListTargets(ctx, user.ID)
+					return nil, &TargetUnavailableError{
+						Target:  target,
+						Reason:  "host disconnected during snapshot: " + err.Error(),
+						Targets: refreshed,
+					}
+				}
+				return nil, fmt.Errorf("snapshot host %q: %w", t.Name, err)
+			}
+			var snap protocol.WorkspaceSnapshot
+			if err := json.Unmarshal([]byte(rawSnap), &snap); err != nil {
+				snap = protocol.WorkspaceSnapshot{Workspace: ws, DownstreamMCPs: []string{}}
+			}
+			if snap.Workspace == "" {
+				snap.Workspace = ws
+			}
+			wsName := filepath.Base(snap.Workspace)
+			now := time.Now().UTC()
+			sess := protocol.SessionInfo{
+				ID:              sessionID,
+				ParentSessionID: parentSessionID,
+				Title:           title,
+				UserID:          user.ID,
+				Target:          t.ID,
+				TargetKind:      protocol.TargetHost,
+				Workspace:       snap.Workspace,
+				WorkspaceName:   wsName,
+				Persistent:      true,
+				State:           "active",
+				CreatedAt:       now,
+				LastActiveAt:    now,
+			}
+			if err := b.store.CreateSession(ctx, sess); err != nil {
+				return nil, fmt.Errorf("persist host session: %w", err)
+			}
+			b.events.Publish(user.ID, protocol.UIStreamEvent{
+				Type:      "session_updated",
+				SessionID: sessionID,
+				Payload:   sess,
+				Timestamp: now,
+			})
+			snap.SessionID = sessionID
+			snap.ParentSessionID = parentSessionID
+			snap.Title = title
+			snap.Target = t.Name
+			snap.TargetKind = protocol.TargetHost
+			snap.WorkspaceName = wsName
+			snap.Persistent = true
+			if snap.DownstreamMCPs == nil {
+				snap.DownstreamMCPs = []string{}
+			}
+			snap.Guide = sessionGuide(protocol.TargetHost)
+			return &InitWorkspaceResult{Snapshot: &snap}, nil
+		}
+	}
+
+	return nil, &TargetUnavailableError{
+		Target:  target,
+		Reason:  "unknown target for this user",
+		Targets: targets,
+	}
+}
+
+// requireActiveSession enforces the session_id hard gate and per-user isolation.
+func (b *Broker) requireActiveSession(ctx context.Context, userID, sessionID string) (*protocol.SessionInfo, error) {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return nil, errors.New("missing required session_id: call init_workspace first to allocate a session")
+	}
+	sess, err := b.store.GetSessionForUser(ctx, sessionID, userID)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, fmt.Errorf("invalid session_id %q: not found for current user (call init_workspace to start a session)", sessionID)
+	}
+	if err != nil {
+		return nil, err
+	}
+	switch sess.State {
+	case "active":
+	case "sleeping", "reaping":
+		if sess, err = b.wakeSession(ctx, userID, sess.ID); err != nil {
+			return nil, err
+		}
+	case "reaped":
+		return nil, fmt.Errorf("session %q was a temporary sandbox and expired after %s without activity; its files are gone. Start a new session with init_workspace", sessionID, b.cfg.IdleTTL)
+	default:
+		return nil, fmt.Errorf("session %q has ended (in Tether, or because its handoff moved to another chat): call init_workspace to start a new session", sessionID)
+	}
+	if sess.TargetKind == protocol.TargetHost && !b.hosts.IsOnline(sess.Target) {
+		name := sess.Target
+		if h, err := b.store.GetHostByID(ctx, sess.Target); err == nil {
+			name = h.Name
+		}
+		return nil, fmt.Errorf("%s is offline: ask the user to open the Tether desktop app on it, then retry", name)
+	}
+	_ = b.store.TouchSession(ctx, sessionID, time.Now().UTC())
+	return sess, nil
+}
+
+// wakeSession gives a sleeping sandbox session a container again: the one another session
+// still shares, or a fresh one on the same saved workspace.
+func (b *Broker) wakeSession(ctx context.Context, userID, sessionID string) (*protocol.SessionInfo, error) {
+	b.wakeMu.Lock()
+	defer b.wakeMu.Unlock()
+	sess, err := b.store.GetSessionForUser(ctx, sessionID, userID)
+	if err != nil {
+		return nil, err
+	}
+	if sess.State == "active" {
+		return sess, nil
+	}
+	if sess.State == "reaping" {
+		return nil, fmt.Errorf("session %q is going to sleep; retry in a few seconds", sessionID)
+	}
+	if b.sandbox == nil {
+		return nil, errors.New("sandbox runtime is not available on this broker")
+	}
+	containerID := sess.ContainerID
+	fresh := true
+	if n, err := b.store.CountOtherActiveSessionsOnContainer(ctx, containerID, sess.ID); err == nil && n > 0 && containerID != "" {
+		fresh = false
+	} else {
+		user, err := b.store.GetUserByID(ctx, userID)
+		if err != nil {
+			return nil, err
+		}
+		spawned, err := b.sandbox.Spawn(ctx, sandbox.SpawnOptions{
+			SessionID:           sess.ID,
+			UserID:              userID,
+			Image:               sess.Image,
+			Workspace:           sess.WorkspaceName,
+			DefaultConfigHostID: user.DefaultConfigHostID,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("wake sandbox: %w", err)
+		}
+		containerID = spawned.ContainerID
+	}
+	now := time.Now().UTC()
+	if err := b.store.WakeSession(ctx, sess.ID, containerID, now); err != nil {
+		return nil, err
+	}
+	sess.ContainerID, sess.State, sess.LastActiveAt = containerID, "active", now
+	b.events.Publish(userID, protocol.UIStreamEvent{Type: "session_updated", SessionID: sess.ID, Payload: *sess, Timestamp: now})
+	note := "The sandbox was asleep and has restarted: files in /workspace are unchanged, but installed system packages, files outside /workspace, and background processes were reset."
+	if fresh {
+		if setup := b.runWorkspaceSetup(ctx, userID, sess); setup != "" {
+			note += " " + setup
+		}
+	}
+	b.events.Enqueue(protocol.SessionEvent{SessionID: sess.ID, UserID: userID, Kind: "sandbox_woke", Title: "Sandbox restarted", Body: note})
+	return sess, nil
+}
+
+const workspaceSetupScript = ".tether/setup.sh"
+
+// runWorkspaceSetup starts the workspace's setup script as a background task when one exists
+// and returns a sentence for the agent about it.
+func (b *Broker) runWorkspaceSetup(ctx context.Context, userID string, sess *protocol.SessionInfo) string {
+	if !sess.Persistent {
+		return ""
+	}
+	out, err := b.sandbox.RunCommand(ctx, sess.ContainerID, sess.Workspace, protocol.RunCommandParams{SessionID: sess.ID, Command: "test -f " + workspaceSetupScript})
+	if err != nil || !strings.Contains(out, "exit=0") {
+		return ""
+	}
+	started, err := b.sandbox.ManageTask(ctx, userID, sess.ContainerID, sess.Workspace, protocol.ManageTaskParams{
+		SessionID: sess.ID, Action: "start", Command: "sh " + workspaceSetupScript,
+	})
+	if err != nil {
+		return "Starting /workspace/" + workspaceSetupScript + " failed: " + err.Error()
+	}
+	var task struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal([]byte(started), &task)
+	return fmt.Sprintf("Started /workspace/%s as background task %s; wait for it (manage_task poll) before relying on what it installs.", workspaceSetupScript, task.ID)
+}
+
+func (b *Broker) callHostTool(ctx context.Context, hostID, sessionID, workspace, tool string, params any) (string, error) {
+	var rawParams json.RawMessage
+	if params != nil {
+		data, err := json.Marshal(params)
+		if err != nil {
+			return "", fmt.Errorf("marshal host tool params: %w", err)
+		}
+		rawParams = data
+	}
+	return b.hosts.CallTool(ctx, hostID, protocol.ToolRequest{
+		SessionID: sessionID,
+		Workspace: workspace,
+		Tool:      tool,
+		Params:    rawParams,
+	})
+}
+
+func (b *Broker) ViewFile(ctx context.Context, userID string, p protocol.ViewFileParams) (string, error) {
+	sess, err := b.requireActiveSession(ctx, userID, p.SessionID)
+	if err != nil {
+		return "", err
+	}
+	switch sess.TargetKind {
+	case protocol.TargetSandbox:
+		return b.sandbox.ViewFile(ctx, sess.ContainerID, sess.Workspace, p)
+	case protocol.TargetHost:
+		return b.callHostTool(ctx, sess.Target, sess.ID, sess.Workspace, "view_file", p)
+	default:
+		return "", fmt.Errorf("unsupported target kind %q", sess.TargetKind)
+	}
+}
+
+func (b *Broker) CreateFile(ctx context.Context, userID string, p protocol.CreateFileParams) (string, error) {
+	sess, err := b.requireActiveSession(ctx, userID, p.SessionID)
+	if err != nil {
+		return "", err
+	}
+	if filepath.Base(p.Path) == protocol.HandoffResponseFile {
+		if hof, err := b.store.GetHandoffClaimedBy(ctx, userID, sess.ID); err == nil && hof.ExpectResponse && hof.Response == "" {
+			return b.deliverHandoffResponse(ctx, userID, sess, hof, p.Content)
+		}
+	}
+	switch sess.TargetKind {
+	case protocol.TargetSandbox:
+		return b.sandbox.CreateFile(ctx, sess.ContainerID, sess.Workspace, p)
+	case protocol.TargetHost:
+		return b.callHostTool(ctx, sess.Target, sess.ID, sess.Workspace, "create_file", p)
+	default:
+		return "", fmt.Errorf("unsupported target kind %q", sess.TargetKind)
+	}
+}
+
+func (b *Broker) EditFile(ctx context.Context, userID string, p protocol.EditFileParams) (string, error) {
+	sess, err := b.requireActiveSession(ctx, userID, p.SessionID)
+	if err != nil {
+		return "", err
+	}
+	switch sess.TargetKind {
+	case protocol.TargetSandbox:
+		return b.sandbox.EditFile(ctx, sess.ContainerID, sess.Workspace, p)
+	case protocol.TargetHost:
+		return b.callHostTool(ctx, sess.Target, sess.ID, sess.Workspace, "edit_file", p)
+	default:
+		return "", fmt.Errorf("unsupported target kind %q", sess.TargetKind)
+	}
+}
+
+func (b *Broker) RunCommand(ctx context.Context, userID string, p protocol.RunCommandParams) (string, error) {
+	sess, err := b.requireActiveSession(ctx, userID, p.SessionID)
+	if err != nil {
+		return "", err
+	}
+	switch sess.TargetKind {
+	case protocol.TargetSandbox:
+		return b.sandbox.RunCommand(ctx, sess.ContainerID, sess.Workspace, p)
+	case protocol.TargetHost:
+		return b.callHostTool(ctx, sess.Target, sess.ID, sess.Workspace, "run_command", p)
+	default:
+		return "", fmt.Errorf("unsupported target kind %q", sess.TargetKind)
+	}
+}
+
+func (b *Broker) ReadSkill(ctx context.Context, userID string, p protocol.ReadSkillParams) (string, error) {
+	sess, err := b.requireActiveSession(ctx, userID, p.SessionID)
+	if err != nil {
+		return "", err
+	}
+	var out string
+	switch sess.TargetKind {
+	case protocol.TargetSandbox:
+		out, err = b.sandbox.ReadSkill(ctx, sess.ContainerID, sess.Workspace, p.Name)
+	case protocol.TargetHost:
+		out, err = b.callHostTool(ctx, sess.Target, sess.ID, sess.Workspace, "read_skill", p)
+	default:
+		return "", fmt.Errorf("unsupported target kind %q", sess.TargetKind)
+	}
+	return out, err
+}
+
+func (b *Broker) ManageTask(ctx context.Context, userID string, p protocol.ManageTaskParams) (string, error) {
+	sess, err := b.requireActiveSession(ctx, userID, p.SessionID)
+	if err != nil {
+		return "", err
+	}
+	switch sess.TargetKind {
+	case protocol.TargetSandbox:
+		return b.sandbox.ManageTask(ctx, userID, sess.ContainerID, sess.Workspace, p)
+	case protocol.TargetHost:
+		return b.callHostTool(ctx, sess.Target, sess.ID, sess.Workspace, "manage_task", p)
+	default:
+		return "", fmt.Errorf("unsupported target kind %q", sess.TargetKind)
+	}
+}
+
+// CheckEvents drains and returns all queued async events for sessionID.
+func (b *Broker) CheckEvents(ctx context.Context, userID string, p protocol.CheckEventsParams) (string, error) {
+	sess, err := b.requireActiveSession(ctx, userID, p.SessionID)
+	if err != nil {
+		return "", err
+	}
+	events := b.events.Drain(sess.ID)
+	if events == nil {
+		events = []protocol.SessionEvent{}
+	}
+	out, _ := json.MarshalIndent(map[string]any{
+		"session_id": sess.ID,
+		"count":      len(events),
+		"events":     events,
+	}, "", "  ")
+	return string(out), nil
+}
+
+// NotifyUser publishes an explicit agent->UI checkpoint, summary, or attention alert.
+func (b *Broker) NotifyUser(ctx context.Context, userID string, p protocol.NotifyUserParams) (*protocol.UserNotification, error) {
+	sess, err := b.requireActiveSession(ctx, userID, p.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	msg := strings.TrimSpace(p.Message)
+	if msg == "" {
+		return nil, errors.New("message is required for notify_user")
+	}
+	level := strings.ToLower(strings.TrimSpace(p.Level))
+	switch level {
+	case "info", "done", "attention":
+	case "":
+		if p.BlockedOnUser {
+			level = "attention"
+		} else {
+			level = "info"
+		}
+	default:
+		return nil, fmt.Errorf("invalid level %q (use info, done, or attention)", p.Level)
+	}
+	var paths []string
+	for _, raw := range p.PathsToReview {
+		if trimmed := strings.TrimSpace(raw); trimmed != "" {
+			paths = append(paths, trimmed)
+		}
+	}
+	notif := protocol.UserNotification{
+		ID:            "ntf_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12],
+		SessionID:     sess.ID,
+		UserID:        userID,
+		Message:       msg,
+		Level:         level,
+		PathsToReview: paths,
+		BlockedOnUser: p.BlockedOnUser,
+		CreatedAt:     time.Now().UTC(),
+	}
+	b.events.Publish(userID, protocol.UIStreamEvent{
+		Type:      "user_notification",
+		SessionID: sess.ID,
+		Payload:   notif,
+		Timestamp: notif.CreatedAt,
+	})
+	if level != "info" || p.BlockedOnUser {
+		title := "Gemini finished"
+		if level == "attention" || p.BlockedOnUser {
+			title = "Gemini needs your input"
+		}
+		b.hosts.PushDesktopNotify(userID, protocol.DesktopNotifyPayload{SessionID: sess.ID, Title: title, Body: msg, Level: level})
+	}
+	return &notif, nil
+}
+
+const handoffTTL = 30 * 24 * time.Hour
+
+// CreateHandoff persists a handoff to a new chat and pushes its card to the UI.
+func (b *Broker) CreateHandoff(ctx context.Context, userID string, p protocol.CreateHandoffParams) (*protocol.HandoffCard, error) {
+	sess, err := b.requireActiveSession(ctx, userID, p.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	card := protocol.HandoffCard{
+		ID:             "hof_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12],
+		SessionID:      sess.ID,
+		UserID:         userID,
+		Title:          strings.TrimSpace(p.Title),
+		Summary:        strings.TrimSpace(p.Summary),
+		Instructions:   strings.TrimSpace(p.Instructions),
+		ExpectResponse: p.ExpectResponse,
+		CreatedAt:      time.Now().UTC(),
+	}
+	if card.Title == "" || card.Instructions == "" {
+		return nil, errors.New("title and instructions are required for create_handoff")
+	}
+	card.Prompt = protocol.HandoffPrompt(card.ID, card.Title)
+	if err := b.store.CreateHandoff(ctx, card, card.CreatedAt.Add(handoffTTL)); err != nil {
+		return nil, fmt.Errorf("save handoff: %w", err)
+	}
+	b.publishHandoff(userID, card)
+	return &card, nil
+}
+
+func (b *Broker) publishHandoff(userID string, card protocol.HandoffCard) {
+	b.events.Publish(userID, protocol.UIStreamEvent{
+		Type:      "handoff",
+		SessionID: card.SessionID,
+		Payload:   card,
+		Timestamp: time.Now().UTC(),
+	})
+}
+
+// deliverHandoffResponse stores a subtask's result, queues it for the parent session, and ends the subtask session.
+func (b *Broker) deliverHandoffResponse(ctx context.Context, userID string, sess *protocol.SessionInfo, hof *protocol.HandoffCard, content string) (string, error) {
+	content = strings.TrimSpace(content)
+	if content == "" {
+		return "", errors.New("the handoff response is empty: put your result in content")
+	}
+	now := time.Now().UTC()
+	if err := b.store.SetHandoffResponse(ctx, hof.ID, content, now); err != nil {
+		return "", fmt.Errorf("save handoff response: %w", err)
+	}
+	hof.Response, hof.RespondedAt = content, &now
+	b.publishHandoff(userID, *hof)
+	b.events.Enqueue(protocol.SessionEvent{
+		SessionID: hof.SessionID,
+		UserID:    userID,
+		Kind:      "handoff_response",
+		Title:     "Handoff finished: " + hof.Title,
+		Body:      content,
+		Meta:      map[string]any{"handoff_id": hof.ID, "session_id": sess.ID},
+	})
+	if _, err := b.CloseSession(ctx, userID, sess.ID); err != nil {
+		slog.Warn("close answered handoff session", "session_id", sess.ID, "err", err)
+	}
+	return "Response delivered to the parent session. This session has ended; no further tool calls are needed.", nil
+}
+
+// IsActiveSessionForUser reports whether sessionID exists, is active, and belongs to userID.
+func (b *Broker) IsActiveSessionForUser(ctx context.Context, userID, sessionID string) bool {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" || userID == "" || b.store == nil {
+		return false
+	}
+	sess, err := b.store.GetSessionForUser(ctx, sessionID, userID)
+	return err == nil && sess.State == "active"
+}
+
+// RecordToolCall persists a tool call log and broadcasts it to connected UI streams.
+func (b *Broker) RecordToolCall(ctx context.Context, log protocol.ToolCallLog) {
+	if log.ID == "" {
+		log.ID = "tc_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12]
+	}
+	if log.CreatedAt.IsZero() {
+		log.CreatedAt = time.Now().UTC()
+	}
+	// Truncate stored output only if extraordinarily huge (>64 KiB) to keep SQLite snappy.
+	const maxStoredOutput = 64 * 1024
+	if len(log.Output) > maxStoredOutput {
+		log.Output = sandbox.TrimUTF8End(log.Output, maxStoredOutput) + "\n... [log truncated for UI storage]"
+	}
+	_ = b.store.RecordToolCall(ctx, log)
+	b.events.Publish(log.UserID, protocol.UIStreamEvent{
+		Type:      "tool_call",
+		SessionID: log.SessionID,
+		Payload:   log,
+		Timestamp: log.CreatedAt,
+	})
+}
+
+// DrainPiggybackEvents atomically drains queued events for a session after verifying user ownership.
+func (b *Broker) DrainPiggybackEvents(ctx context.Context, userID, sessionID string) []protocol.SessionEvent {
+	if sessionID == "" || userID == "" {
+		return nil
+	}
+	sess, err := b.store.GetSessionForUser(ctx, sessionID, userID)
+	if err != nil || sess.State != "active" {
+		return nil
+	}
+	return b.events.Drain(sessionID)
+}
+
+// workspaceSlug turns how people and LLMs name projects ("My Project", "/workspace/my-project")
+// into a saved-workspace name; it returns "" when nothing usable is left.
+func workspaceSlug(raw string) string {
+	name := strings.TrimSpace(raw)
+	name = strings.Trim(strings.TrimPrefix(name, "/workspace"), "/")
+	var sb strings.Builder
+	dash := false
+	for _, r := range strings.ToLower(name) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' || r == '.' {
+			sb.WriteRune(r)
+			dash = false
+		} else if !dash && sb.Len() > 0 {
+			sb.WriteRune('-')
+			dash = true
+		}
+	}
+	slug := strings.Trim(sb.String(), "-.")
+	if len(slug) > 64 {
+		slug = strings.Trim(slug[:64], "-.")
+	}
+	return slug
+}
+
+// uniqueWorkspaceName returns base (or "session") with a numeric suffix if a workspace of that name exists.
+func (b *Broker) uniqueWorkspaceName(userID, base string) string {
+	if base == "" {
+		base = "session"
+	}
+	taken := map[string]bool{}
+	if list, err := b.ListUserWorkspaces(userID); err == nil {
+		for _, w := range list {
+			taken[w.Name] = true
+		}
+	}
+	if len(base) > 60 {
+		base = base[:60]
+	}
+	name := base
+	for i := 2; taken[name]; i++ {
+		name = fmt.Sprintf("%s-%d", base, i)
+	}
+	return name
+}
+
+func truncateRunes(s string, n int) string {
+	r := []rune(strings.TrimSpace(s))
+	if len(r) <= n {
+		return string(r)
+	}
+	return string(r[:n]) + "…"
+}

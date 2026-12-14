@@ -1,0 +1,48 @@
+.PHONY: build-web build-broker build-host build-host-windows build-host-macos install-desktop run-broker test test-integration docker-sandbox docker-up fmt clean
+
+HOST_TAGS ?= desktop,production,webkit2_41
+VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
+COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo none)
+BUILD_DATE ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
+
+VER_PKG := github.com/Lenart12/tether-mcp/internal/version
+LDFLAGS := -s -w -X $(VER_PKG).Version=$(VERSION) -X $(VER_PKG).Commit=$(COMMIT) -X $(VER_PKG).Date=$(BUILD_DATE)
+
+build-web:
+	cd web && ([ -d node_modules ] || npm ci) && npm run build && touch dist/.gitkeep
+
+build-broker: build-web
+	go build -trimpath -ldflags "$(LDFLAGS)" -o bin/tether-broker ./cmd/broker
+
+build-host: build-web
+	go build -trimpath -tags "$(HOST_TAGS)" -ldflags "$(LDFLAGS)" -o bin/tether-host ./cmd/host
+
+build-host-windows: build-web
+	GOOS=windows GOARCH=amd64 go build -trimpath -tags "desktop,production" -ldflags "-H windowsgui $(LDFLAGS)" -o bin/tether-host.exe ./cmd/host
+
+build-host-macos: build-web
+	go build -trimpath -tags "desktop,production" -ldflags "$(LDFLAGS)" -o bin/tether-host ./cmd/host
+
+install-desktop: build-host
+	./bin/tether-host --install-desktop
+
+run-broker: build-web
+	go run ./cmd/broker
+
+test:
+	go test -race -tags "$(HOST_TAGS)" ./...
+
+test-integration:
+	TETHER_DOCKER_INTEGRATION=1 go test -v -race ./internal/sandbox/...
+
+docker-sandbox:
+	docker build -f deploy/Dockerfile.sandbox -t tether-sandbox:latest .
+
+docker-up: docker-sandbox
+	docker compose -f deploy/docker-compose.yml --env-file .env up --build -d
+
+fmt:
+	gofmt -s -w .
+
+clean:
+	rm -rf bin/ dist/

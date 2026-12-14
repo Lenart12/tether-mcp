@@ -1,0 +1,42 @@
+name: tether-host
+arch: amd64
+platform: linux
+version: "${VERSION}"
+section: utils
+priority: optional
+maintainer: "Lenart12 <https://github.com/Lenart12/tether-mcp>"
+description: |
+  Tether desktop host agent
+  Pairs your computer with a self-hosted tether-broker instance.
+homepage: "https://github.com/Lenart12/tether-mcp"
+license: AGPL-3.0-only
+
+overrides:
+  deb:
+    depends:
+      - libgtk-3-0t64 | libgtk-3-0
+      - libwebkit2gtk-4.1-0
+      - libayatana-appindicator3-1
+  rpm:
+    depends:
+      - gtk3
+      - webkit2gtk4.1
+      - libayatana-appindicator-gtk3
+
+contents:
+  - src: ./dist/tether-host
+    dst: /usr/bin/tether-host
+    file_info:
+      mode: 0755
+  - src: ./deploy/tether-host.desktop
+    dst: /usr/share/applications/tether-host.desktop
+    file_info:
+      mode: 0644
+  - src: ./cmd/host/assets/icon-64.png
+    dst: /usr/share/icons/hicolor/64x64/apps/tether-host.png
+    file_info:
+      mode: 0644
+  - src: ./cmd/host/assets/icon-256.png
+    dst: /usr/share/icons/hicolor/256x256/apps/tether-host.png
+    file_info:
+      mode: 0644

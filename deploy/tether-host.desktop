@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Tether
+GenericName=Tether desktop app
+Comment=Let AI assistants work on this computer through Tether
+Exec=tether-host
+Icon=tether-host
+Terminal=false
+Categories=Development;Utility;
+StartupNotify=true
+StartupWMClass=tether-host

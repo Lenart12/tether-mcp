@@ -1,0 +1,34 @@
+# Version control
+.git/
+.gitignore
+.github/
+
+# Build outputs & local binaries
+bin/
+dist/
+tether-broker
+tether-host
+tether-host.exe
+
+# Local runtime state & secrets
+data/
+data.bak-*/
+.env
+.env.*
+*.db
+*.db-shm
+*.db-wal
+identity.json
+
+# Web dependencies & local build output (rebuilt inside web-builder stage)
+web/node_modules/
+web/dist/
+
+# Docs & IDE config
+docs/
+README.md
+SECURITY.md
+.DS_Store
+.idea/
+.vscode/
+*.swp

@@ -1,0 +1,35 @@
+services:
+  tether-broker:
+    image: ghcr.io/lenart12/tether-broker:${TETHER_VERSION:-latest}
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.broker
+    container_name: tether-broker
+    restart: unless-stopped
+    env_file:
+      - ../.env
+    environment:
+      TETHER_LISTEN_ADDR: ":8080"
+      TETHER_DATA_DIR: "/data"
+      # Must be an absolute path on the Docker host matching ../data so sibling
+      # sandbox containers can bind-mount workspaces and synced skills & rules bundles.
+      TETHER_HOST_DATA_DIR: "${TETHER_HOST_DATA_DIR:?Set TETHER_HOST_DATA_DIR in .env to the absolute host path of ./data}"
+    ports:
+      - "${TETHER_HOST_BIND:-127.0.0.1:8080}:8080"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/tether-broker", "--healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    volumes:
+      - ../data:/data
+      - /var/run/docker.sock:/var/run/docker.sock
+
+  # Build helper for building the default sandbox image locally (not kept running)
+  tether-sandbox-image:
+    image: ghcr.io/lenart12/tether-sandbox:${TETHER_VERSION:-latest}
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.sandbox
+    profiles: ["build-sandbox"]

@@ -1,0 +1,264 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  packages: write
+
+env:
+  REGISTRY: ghcr.io
+  OWNER_LOWER: lenart12
+
+jobs:
+  docker:
+    name: Publish Multi-Arch Docker Images
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - name: tether-broker
+            dockerfile: deploy/Dockerfile.broker
+          - name: tether-sandbox
+            dockerfile: deploy/Dockerfile.sandbox
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.OWNER_LOWER }}/${{ matrix.name }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}
+
+      - name: Build and push ${{ matrix.name }}
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            VERSION=${{ github.ref_name }}
+            COMMIT=${{ github.sha }}
+            BUILD_DATE=${{ steps.meta.outputs.created }}
+          cache-from: type=gha,scope=${{ matrix.name }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.name }}
+
+  build-linux-windows:
+    name: Build Linux & Windows Binaries
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install Linux desktop & packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgtk-3-dev \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            pkg-config \
+            zip \
+            file
+          go install github.com/goreleaser/nfpm/v2/cmd/nfpm@latest
+          curl -fsSL -o /tmp/appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x /tmp/appimagetool
+
+      - name: Build web UI
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+
+      - name: Build release binaries
+        env:
+          VERSION: ${{ github.ref_name }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          VER_PKG="github.com/Lenart12/tether-mcp/internal/version"
+          LDFLAGS="-s -w -X ${VER_PKG}.Version=${VERSION} -X ${VER_PKG}.Commit=${COMMIT:0:12} -X ${VER_PKG}.Date=${BUILD_DATE}"
+          mkdir -p dist
+
+          # Linux desktop tether-host (amd64): .tar.gz, .deb, .rpm, .AppImage
+          go build -trimpath -tags "desktop,production,webkit2_41" -ldflags "${LDFLAGS}" -o dist/tether-host ./cmd/host
+          tar -C dist -czf dist/tether-host-linux-amd64.tar.gz tether-host
+
+          # .deb and .rpm via nfpm
+          VERSION="${VERSION#v}" nfpm package --config deploy/nfpm.yaml --packager deb --target dist/tether-host-linux-amd64.deb
+          VERSION="${VERSION#v}" nfpm package --config deploy/nfpm.yaml --packager rpm --target dist/tether-host-linux-amd64.rpm
+
+          # AppImage via appimagetool (bundles binary + tray indicator libs; uses host GTK3/WebKitGTK 4.1)
+          mkdir -p AppDir/usr/bin AppDir/usr/lib AppDir/usr/share/applications AppDir/usr/share/icons/hicolor/256x256/apps
+          cp dist/tether-host AppDir/usr/bin/tether-host
+          cp deploy/tether-host.desktop AppDir/tether-host.desktop
+          cp deploy/tether-host.desktop AppDir/usr/share/applications/tether-host.desktop
+          cp cmd/host/assets/icon-256.png AppDir/tether-host.png
+          cp cmd/host/assets/icon-256.png AppDir/usr/share/icons/hicolor/256x256/apps/tether-host.png
+          for lib in libayatana-appindicator3.so.1 libayatana-indicator3.so.7 libayatana-ido3-0.4.so.0 libdbusmenu-gtk3.so.4 libdbusmenu-glib.so.4; do
+            src=$(ldconfig -p | awk -v l="$lib" '$1 == l {print $NF; exit}')
+            if [ -n "${src:-}" ] && [ -f "$src" ]; then
+              cp -L "$src" "AppDir/usr/lib/$lib"
+            fi
+          done
+          cat > AppDir/AppRun <<'EOF'
+          #!/bin/sh
+          HERE="$(dirname "$(readlink -f "$0")")"
+          export LD_LIBRARY_PATH="${HERE}/usr/lib:${LD_LIBRARY_PATH:-}"
+          exec "${HERE}/usr/bin/tether-host" "$@"
+          EOF
+          chmod +x AppDir/AppRun
+          ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 /tmp/appimagetool AppDir dist/Tether-x86_64.AppImage
+          rm -rf AppDir dist/tether-host
+
+          # Linux headless tether-host & tether-broker (amd64 & arm64)
+          for arch in amd64 arm64; do
+            CGO_ENABLED=0 GOOS=linux GOARCH="${arch}" go build -trimpath -ldflags "${LDFLAGS}" -o dist/tether-host ./cmd/host
+            tar -C dist -czf "dist/tether-host-headless-linux-${arch}.tar.gz" tether-host
+            rm -f dist/tether-host
+
+            CGO_ENABLED=0 GOOS=linux GOARCH="${arch}" go build -trimpath -ldflags "${LDFLAGS}" -o dist/tether-broker ./cmd/broker
+            tar -C dist -czf "dist/tether-broker-linux-${arch}.tar.gz" tether-broker
+            rm -f dist/tether-broker
+          done
+
+          # Windows desktop tether-host.exe (amd64)
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -tags "desktop,production" -ldflags "-H windowsgui ${LDFLAGS}" -o dist/tether-host.exe ./cmd/host
+          (cd dist && zip -q tether-host-windows-amd64.zip tether-host.exe)
+          rm -f dist/tether-host.exe
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: binaries-linux-windows
+          path: dist/*
+
+  build-macos:
+    name: Build macOS App Bundle
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Build web UI
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+
+      - name: Build Tether.app (darwin/arm64)
+        env:
+          VERSION: ${{ github.ref_name }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          CLEAN_VER="${VERSION#v}"
+          VER_PKG="github.com/Lenart12/tether-mcp/internal/version"
+          LDFLAGS="-s -w -X ${VER_PKG}.Version=${VERSION} -X ${VER_PKG}.Commit=${COMMIT:0:12} -X ${VER_PKG}.Date=${BUILD_DATE}"
+
+          mkdir -p dist/Tether.app/Contents/MacOS dist/Tether.app/Contents/Resources
+          CGO_ENABLED=1 GOOS=darwin GOARCH=arm64 go build -trimpath -tags "desktop,production" -ldflags "${LDFLAGS}" -o dist/Tether.app/Contents/MacOS/tether-host ./cmd/host
+
+          # Build macOS .icns from icon-256.png
+          mkdir -p dist/Tether.iconset
+          for sz in 16 32 64 128 256; do
+            sips -z $sz $sz cmd/host/assets/icon-256.png --out "dist/Tether.iconset/icon_${sz}x${sz}.png" >/dev/null
+          done
+          iconutil -c icns dist/Tether.iconset -o dist/Tether.app/Contents/Resources/Tether.icns
+          rm -rf dist/Tether.iconset
+
+          cat > dist/Tether.app/Contents/Info.plist <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleExecutable</key>
+            <string>tether-host</string>
+            <key>CFBundleIconFile</key>
+            <string>Tether</string>
+            <key>CFBundleIdentifier</key>
+            <string>com.lenart12.tether</string>
+            <key>CFBundleName</key>
+            <string>Tether</string>
+            <key>CFBundleDisplayName</key>
+            <string>Tether</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${CLEAN_VER}</string>
+            <key>CFBundleVersion</key>
+            <string>${CLEAN_VER}</string>
+            <key>LSMinimumSystemVersion</key>
+            <string>12.0</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+          </dict>
+          </plist>
+          EOF
+
+          (cd dist && zip -qry Tether-darwin-arm64.zip Tether.app)
+          rm -rf dist/Tether.app
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: binaries-macos
+          path: dist/Tether-darwin-arm64.zip
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [docker, build-linux-windows, build-macos]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        working-directory: release-assets
+        run: sha256sum * > SHA256SUMS
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*
+          generate_release_notes: true
