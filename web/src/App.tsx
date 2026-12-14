@@ -337,7 +337,7 @@ export default function App() {
               return next;
             });
           } else {
-            setBusyUntil((prev) => ({ ...prev, [call.session_id]: Date.now() + 20000 }));
+            setBusyUntil((prev) => ({ ...prev, [call.session_id]: Date.now() + (call.running ? 50000 : 20000) }));
             setAttentionSessions((prev) => {
               if (!prev[call.session_id]) return prev;
               const next = { ...prev };
@@ -350,12 +350,32 @@ export default function App() {
           setSessions((prev) =>
             prev.map((s) => (s.id === call.session_id ? { ...s, last_active_at: call.created_at } : s)),
           );
+          // manage_task start/poll/stop return a TaskInfo snapshot with a larger tail than task events carry.
+          const snap =
+            call.tool_name === "manage_task" && !call.is_error
+              ? (safeParseArgs(call.output) as unknown as TaskInfo)
+              : undefined;
           setTimeline((prev) => {
             if (!prev || prev.session.id !== call.session_id) return prev;
-            if (prev.tool_calls.some((c) => c.id === call.id)) return prev;
+            const idx = prev.tool_calls.findIndex((c) => c.id === call.id);
+            const nextCalls =
+              idx >= 0 ? prev.tool_calls.map((c, i) => (i === idx ? call : c)) : [...prev.tool_calls, call];
             const nextPending =
-              call.tool_name === "check_events" || call.tool_name !== "init_workspace" ? [] : prev.pending_events;
-            return { ...prev, tool_calls: [...prev.tool_calls, call], pending_events: nextPending };
+              !call.running && (call.tool_name === "check_events" || call.tool_name !== "init_workspace")
+                ? []
+                : prev.pending_events;
+            let tasks = prev.tasks;
+            if (snap?.id && snap.state) {
+              const ti = tasks.findIndex((t) => t.id === snap.id);
+              const cur = tasks[ti];
+              // The snapshot was taken before this event was sent, so never let it undo a newer exit or output.
+              const fresher =
+                !cur ||
+                ((cur.state === "running" || snap.state !== "running") &&
+                  snap.stdout_bytes + snap.stderr_bytes >= cur.stdout_bytes + cur.stderr_bytes);
+              if (fresher) tasks = ti >= 0 ? tasks.map((t, i) => (i === ti ? snap : t)) : [...tasks, snap];
+            }
+            return { ...prev, tool_calls: nextCalls, pending_events: nextPending, tasks };
           });
           if (call.tool_name !== "init_workspace") {
             setIdleAlerts((prev) => {
@@ -1047,7 +1067,8 @@ export default function App() {
             s.id,
             (busyUntil[s.id] || 0) > now ||
               Object.keys(runningTasks[s.id] || {}).length > 0 ||
-              (timeline?.session.id === s.id && timeline.tasks.some((t) => t.state === "running")),
+              (timeline?.session.id === s.id &&
+                (timeline.tasks.some((t) => t.state === "running") || timeline.tool_calls.some((c) => c.running))),
           ]),
         )}
         attention={Object.fromEntries(

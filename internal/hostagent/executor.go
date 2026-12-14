@@ -79,6 +79,13 @@ func newRingBuffer(capacity int) *ringBuffer {
 	}
 }
 
+// Total returns how many bytes were ever written, including those trimmed from the buffer.
+func (r *ringBuffer) Total() int64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.total
+}
+
 func (r *ringBuffer) Write(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
@@ -973,6 +980,39 @@ func runQuickCmd(ctx context.Context, dir, command string) (string, string, int,
 	return ob.String(), eb.String(), code, err
 }
 
+// taskStreamInterval throttles live task_updated events while a background task produces output.
+var taskStreamInterval = time.Second
+
+// streamTaskOutput emits task_updated at most once per taskStreamInterval while a promoted
+// task is running and its output has grown, so the UI can show live output.
+func (e *Executor) streamTaskOutput(sessionID string, lt *localTask) {
+	ticker := time.NewTicker(taskStreamInterval)
+	defer ticker.Stop()
+	var lastBytes int64
+	for {
+		select {
+		case <-lt.doneCh:
+			return
+		case <-ticker.C:
+		}
+		total := lt.stdout.Total() + lt.stderr.Total()
+		// eventMu orders this against task_started/task_exited, so a stale "running" snapshot never follows the exit.
+		lt.eventMu.Lock()
+		lt.mu.Lock()
+		live := lt.promoted && !lt.suppressExit && lt.info.State == "running"
+		lt.mu.Unlock()
+		if live && total != lastBytes {
+			e.emitTaskEvent(protocol.HostTaskEvent{
+				SessionID: sessionID,
+				Kind:      "task_updated",
+				Task:      lt.snapshot(defaultTailCap),
+			})
+		}
+		lastBytes = total
+		lt.eventMu.Unlock()
+	}
+}
+
 func (e *Executor) emitTaskEvent(ev protocol.HostTaskEvent) {
 	e.mu.Lock()
 	cb := e.onTaskEvent
@@ -1054,6 +1094,7 @@ func (e *Executor) startLocalTask(sessionID, cwd, command string, promoted bool,
 		})
 	}
 
+	go e.streamTaskOutput(sessionID, lt)
 	go func() {
 		defer close(lt.doneCh)
 		waitErr := cmd.Wait()

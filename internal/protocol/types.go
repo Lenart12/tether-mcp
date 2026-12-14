@@ -295,6 +295,7 @@ type ToolCallLog struct {
 	Arguments  string    `json:"arguments"`
 	Output     string    `json:"output"`
 	IsError    bool      `json:"is_error"`
+	Running    bool      `json:"running,omitempty"`
 	DurationMs int64     `json:"duration_ms"`
 	CreatedAt  time.Time `json:"created_at"`
 }

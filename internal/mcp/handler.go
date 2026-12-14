@@ -7,7 +7,10 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
+
+	"github.com/google/uuid"
 
 	"github.com/Lenart12/tether-mcp/internal/auth"
 	"github.com/Lenart12/tether-mcp/internal/broker"
@@ -89,7 +92,10 @@ type callToolResult struct {
 
 const maxMCPBodyBytes = 4 << 20
 
-var nullID = json.RawMessage("null")
+var (
+	nullID               = json.RawMessage("null")
+	runningToolCallDelay = time.Second
+)
 
 func isSupportedProtocolVersion(v string) bool {
 	switch v {
@@ -367,7 +373,60 @@ func (h *Handler) handleToolCall(ctx context.Context, rawParams json.RawMessage)
 	}
 
 	start := time.Now()
+	callID := "tc_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12]
+
+	var (
+		runMu            sync.Mutex
+		runFinished      bool
+		runningPublished bool
+		recorded         bool
+	)
+	runningLog := protocol.ToolCallLog{
+		ID:        callID,
+		SessionID: sessionID,
+		UserID:    user.ID,
+		ToolName:  p.Name,
+		Arguments: string(args),
+		Running:   true,
+		CreatedAt: start.UTC(),
+	}
+	if trackedInFlight && p.Name == "run_command" {
+		timer := time.AfterFunc(runningToolCallDelay, func() {
+			runMu.Lock()
+			defer runMu.Unlock()
+			if !runFinished {
+				h.broker.PublishRunningToolCall(runningLog)
+				runningPublished = true
+			}
+		})
+		defer timer.Stop()
+	}
+	// finishRunning ends the in-flight indicator and reports whether the UI was shown a running row.
+	finishRunning := func() bool {
+		runMu.Lock()
+		defer runMu.Unlock()
+		if !runFinished {
+			runFinished = true
+			if runningPublished {
+				h.broker.ClearRunningToolCall(runningLog.SessionID, callID)
+			}
+		}
+		return runningPublished
+	}
+	// A running row with no recorded result (RPC error, panic) would spin forever in the UI, so close it as failed.
+	defer func() {
+		if finishRunning() && !recorded {
+			failed := runningLog
+			failed.Running = false
+			failed.IsError = true
+			failed.Output = "Tool call ended without a result."
+			failed.DurationMs = time.Since(start).Milliseconds()
+			h.broker.RecordToolCall(context.WithoutCancel(ctx), failed)
+		}
+	}()
+
 	res, resolvedSessionID, rpcErr := h.executeTool(ctx, user, p.Name, args)
+	finishRunning()
 	if rpcErr != nil {
 		return nil, rpcErr
 	}
@@ -397,7 +456,9 @@ func (h *Handler) handleToolCall(ctx context.Context, rawParams json.RawMessage)
 		if len(res.Content) > 0 {
 			outText = res.Content[0].Text
 		}
-		h.broker.RecordToolCall(ctx, protocol.ToolCallLog{
+		// WithoutCancel: the result must persist even when the MCP client gave up waiting (e.g. its 60s deadline).
+		h.broker.RecordToolCall(context.WithoutCancel(ctx), protocol.ToolCallLog{
+			ID:         callID,
 			SessionID:  sessionID,
 			UserID:     user.ID,
 			ToolName:   p.Name,
@@ -407,6 +468,7 @@ func (h *Handler) handleToolCall(ctx context.Context, rawParams json.RawMessage)
 			DurationMs: time.Since(start).Milliseconds(),
 			CreatedAt:  start.UTC(),
 		})
+		recorded = true
 	}
 
 	return res, nil

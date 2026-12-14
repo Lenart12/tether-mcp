@@ -255,6 +255,17 @@ func (b *Broker) GetSessionTimeline(ctx context.Context, userID, sessionID strin
 	if toolCalls == nil {
 		toolCalls = []protocol.ToolCallLog{}
 	}
+	if running := b.RunningToolCalls(sessionID); len(running) > 0 {
+		seen := make(map[string]struct{}, len(toolCalls))
+		for _, tc := range toolCalls {
+			seen[tc.ID] = struct{}{}
+		}
+		for _, rc := range running {
+			if _, ok := seen[rc.ID]; !ok {
+				toolCalls = append(toolCalls, rc)
+			}
+		}
+	}
 	handoffs, err := b.store.ListHandoffsBySession(ctx, userID, sessionID)
 	if err != nil {
 		return nil, err

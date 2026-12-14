@@ -283,8 +283,13 @@ func TestRunCommandAutoPromotion(t *testing.T) {
 	}
 
 	evMu.Lock()
-	if len(events) != 2 || events[0].Kind != "task_started" || events[1].Kind != "task_exited" {
-		t.Fatalf("expected [task_started, task_exited], got %+v", events)
+	if len(events) < 2 || events[0].Kind != "task_started" || events[len(events)-1].Kind != "task_exited" {
+		t.Fatalf("expected task_started first and task_exited last, got %+v", events)
+	}
+	for _, ev := range events[1 : len(events)-1] {
+		if ev.Kind != "task_updated" {
+			t.Fatalf("expected only task_updated between start and exit, got %+v", events)
+		}
 	}
 	evMu.Unlock()
 
@@ -308,5 +313,63 @@ func TestRunCommandAutoPromotion(t *testing.T) {
 	}
 	if tasks := exec.ListSessionTasks("sess_cancel"); len(tasks) != 0 {
 		t.Fatalf("expected no promoted tasks after context cancel, got %+v", tasks)
+	}
+}
+
+func TestTaskOutputStreaming(t *testing.T) {
+	origInterval := taskStreamInterval
+	taskStreamInterval = 20 * time.Millisecond
+	t.Cleanup(func() { taskStreamInterval = origInterval })
+
+	ws := t.TempDir()
+	ctx := context.Background()
+	var evMu sync.Mutex
+	events := map[string][]protocol.HostTaskEvent{}
+	exitCh := make(chan string, 4)
+	exec := NewExecutor(func(ev protocol.HostTaskEvent) {
+		evMu.Lock()
+		events[ev.SessionID] = append(events[ev.SessionID], ev)
+		evMu.Unlock()
+		if ev.Kind == "task_exited" {
+			exitCh <- ev.SessionID
+		}
+	})
+	t.Cleanup(exec.StopAllTasks)
+
+	for _, sid := range []string{"sess_chatty", "sess_silent"} {
+		cmd := "for i in 1 2 3; do echo tick$i; sleep 0.1; done"
+		if sid == "sess_silent" {
+			cmd = "sleep 0.3"
+		}
+		if _, err := exec.manageTask(ctx, sid, ws, protocol.ManageTaskParams{Action: "start", Command: cmd}); err != nil {
+			t.Fatalf("start %s: %v", sid, err)
+		}
+	}
+	for range 2 {
+		select {
+		case <-exitCh:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for task_exited")
+		}
+	}
+
+	evMu.Lock()
+	defer evMu.Unlock()
+	chatty := events["sess_chatty"]
+	if chatty[len(chatty)-1].Kind != "task_exited" {
+		t.Fatalf("expected task_exited last, got %+v", chatty)
+	}
+	streamed := false
+	for _, ev := range chatty[1 : len(chatty)-1] {
+		if ev.Kind != "task_updated" || ev.Task.State != "running" {
+			t.Fatalf("expected only running task_updated between start and exit, got %+v", ev)
+		}
+		streamed = streamed || strings.Contains(ev.Task.Stdout, "tick1")
+	}
+	if !streamed {
+		t.Fatalf("expected a live task_updated carrying output, got %+v", chatty)
+	}
+	if silent := events["sess_silent"]; len(silent) != 2 {
+		t.Fatalf("expected no task_updated for a task without output, got %+v", silent)
 	}
 }

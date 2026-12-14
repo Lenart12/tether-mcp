@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -293,6 +294,46 @@ func TestDockerSandboxIntegration(t *testing.T) {
 	})
 	if err != nil || !strings.Contains(pollOut, "ECHO:hello-stdin") || !strings.Contains(pollOut, `"state": "exited"`) {
 		t.Fatalf("manage_task poll failed: err=%v out=%s", err, pollOut)
+	}
+
+	// 5b. A chatty background task streams live task_updated output before task_exited.
+	origInterval := taskStreamInterval
+	taskStreamInterval = 20 * time.Millisecond
+	var streamMu sync.Mutex
+	var streamed []TaskEvent
+	streamExit := make(chan struct{}, 1)
+	mgr.SetTaskEventHandler(func(ev TaskEvent) {
+		streamMu.Lock()
+		streamed = append(streamed, ev)
+		streamMu.Unlock()
+		if ev.Kind == "task_exited" {
+			streamExit <- struct{}{}
+		}
+	})
+	if _, err := mgr.ManageTask(ctx, "u1", res.ContainerID, res.Workspace, protocol.ManageTaskParams{
+		SessionID: "sess_stream_" + randomHex(4),
+		Action:    "start",
+		Command:   "for i in 1 2 3; do echo tick$i; sleep 0.2; done",
+	}); err != nil {
+		t.Fatalf("start streaming task: %v", err)
+	}
+	select {
+	case <-streamExit:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("timed out waiting for streaming task to exit")
+	}
+	taskStreamInterval = origInterval
+	streamMu.Lock()
+	liveOutput := false
+	for _, ev := range streamed[:len(streamed)-1] {
+		if ev.Kind != "task_updated" || ev.Task.State != "running" {
+			t.Fatalf("expected only running task_updated before task_exited, got %+v", ev)
+		}
+		liveOutput = liveOutput || strings.Contains(ev.Task.Stdout, "tick1")
+	}
+	streamMu.Unlock()
+	if !liveOutput {
+		t.Fatalf("expected live task_updated carrying output, got %+v", streamed)
 	}
 
 	// 6. manage_task stop kills long-running task

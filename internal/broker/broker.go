@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -49,7 +50,9 @@ type Broker struct {
 	authMu  sync.RWMutex
 	authSrv *auth.Server
 	// ponytail: one global lock serializes sandbox wake-ups; per-session locks if wakes ever contend.
-	wakeMu sync.Mutex
+	wakeMu       sync.Mutex
+	runningMu    sync.Mutex
+	runningCalls map[string]map[string]protocol.ToolCallLog // sessionID -> callID -> log
 }
 
 // New creates a new Broker instance and wires sandbox task lifecycle events into the EventHub.
@@ -876,6 +879,64 @@ func (b *Broker) IsActiveSessionForUser(ctx context.Context, userID, sessionID s
 	}
 	sess, err := b.store.GetSessionForUser(ctx, sessionID, userID)
 	return err == nil && sess.State == "active"
+}
+
+// PublishRunningToolCall records an in-flight tool call in memory and broadcasts it to UI streams.
+func (b *Broker) PublishRunningToolCall(log protocol.ToolCallLog) {
+	if log.ID == "" {
+		log.ID = "tc_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12]
+	}
+	if log.CreatedAt.IsZero() {
+		log.CreatedAt = time.Now().UTC()
+	}
+	log.Running = true
+	b.runningMu.Lock()
+	if b.runningCalls == nil {
+		b.runningCalls = make(map[string]map[string]protocol.ToolCallLog)
+	}
+	if b.runningCalls[log.SessionID] == nil {
+		b.runningCalls[log.SessionID] = make(map[string]protocol.ToolCallLog)
+	}
+	b.runningCalls[log.SessionID][log.ID] = log
+	b.runningMu.Unlock()
+
+	b.events.Publish(log.UserID, protocol.UIStreamEvent{
+		Type:      "tool_call",
+		SessionID: log.SessionID,
+		Payload:   log,
+		Timestamp: time.Now().UTC(),
+	})
+}
+
+// ClearRunningToolCall removes an in-flight tool call from memory once it completes or aborts.
+func (b *Broker) ClearRunningToolCall(sessionID, callID string) {
+	b.runningMu.Lock()
+	if m := b.runningCalls[sessionID]; m != nil {
+		delete(m, callID)
+		if len(m) == 0 {
+			delete(b.runningCalls, sessionID)
+		}
+	}
+	b.runningMu.Unlock()
+}
+
+// RunningToolCalls returns a sorted snapshot of active in-flight tool calls for sessionID.
+func (b *Broker) RunningToolCalls(sessionID string) []protocol.ToolCallLog {
+	b.runningMu.Lock()
+	m := b.runningCalls[sessionID]
+	if len(m) == 0 {
+		b.runningMu.Unlock()
+		return nil
+	}
+	out := make([]protocol.ToolCallLog, 0, len(m))
+	for _, log := range m {
+		out = append(out, log)
+	}
+	b.runningMu.Unlock()
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].CreatedAt.Before(out[j].CreatedAt)
+	})
+	return out
 }
 
 // RecordToolCall persists a tool call log and broadcasts it to connected UI streams.

@@ -51,6 +51,13 @@ func newRingBuffer(maxBytes int) *ringBuffer {
 	}
 }
 
+// Total returns how many bytes were ever written, including those trimmed from the buffer.
+func (r *ringBuffer) Total() int64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.total
+}
+
 func (r *ringBuffer) Write(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
@@ -310,6 +317,7 @@ fi`
 	}
 
 	go m.watchTask(h)
+	go m.streamTaskOutput(h)
 	return h, nil
 }
 
@@ -325,6 +333,45 @@ func (m *Manager) taskStart(ctx context.Context, userID, containerID, workspace 
 	snap := h.snapshot(0)
 	b, _ := json.MarshalIndent(snap, "", "  ")
 	return string(b), nil
+}
+
+// taskStreamInterval throttles live task_updated events while a background task produces output.
+var taskStreamInterval = time.Second
+
+// streamTaskOutput emits task_updated at most once per taskStreamInterval while a promoted
+// task is running and its output has grown, so the UI can show live output.
+func (m *Manager) streamTaskOutput(h *taskHandle) {
+	ticker := time.NewTicker(taskStreamInterval)
+	defer ticker.Stop()
+	var lastBytes int64
+	for {
+		select {
+		case <-h.doneCh:
+			return
+		case <-ticker.C:
+		}
+		total := h.stdout.Total() + h.stderr.Total()
+		// eventMu orders this against the promotion and exit events, so a stale "running" snapshot never follows task_exited.
+		h.eventMu.Lock()
+		h.mu.Lock()
+		live := h.promoted && !h.suppressExit && h.state == "running"
+		h.mu.Unlock()
+		if live && total != lastBytes {
+			m.tasksMu.Lock()
+			cb := m.onTaskEvent
+			m.tasksMu.Unlock()
+			if cb != nil {
+				cb(TaskEvent{
+					SessionID: h.sessionID,
+					UserID:    h.userID,
+					Kind:      "task_updated",
+					Task:      h.snapshot(defaultPollTail),
+				})
+			}
+		}
+		lastBytes = total
+		h.eventMu.Unlock()
+	}
 }
 
 func (m *Manager) watchTask(h *taskHandle) {

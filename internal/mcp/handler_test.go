@@ -323,3 +323,155 @@ func TestMCPJSONRPC20EdgeCasesAndBootstrapGuide(t *testing.T) {
 		t.Fatalf("expected warmup init_workspace to allocate a session_id")
 	}
 }
+
+type blockingRuntime struct {
+	stubRuntime
+	blockCh chan struct{}
+	panics  bool
+}
+
+func (r *blockingRuntime) RunCommand(_ context.Context, _, _, _ string, p protocol.RunCommandParams) (string, error) {
+	if r.blockCh != nil {
+		<-r.blockCh
+	}
+	if r.panics {
+		panic("runtime blew up")
+	}
+	return "exit=0\n" + p.Command, nil
+}
+
+func TestRunCommandRunningIndicatorDelay(t *testing.T) {
+	origDelay := runningToolCallDelay
+	runningToolCallDelay = 40 * time.Millisecond
+	t.Cleanup(func() { runningToolCallDelay = origDelay })
+
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "mcp-running.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	authSrv, err := auth.NewServer(ctx, st, auth.Config{PublicURL: "https" + "://tether.test"})
+	if err != nil {
+		t.Fatalf("new auth: %v", err)
+	}
+	u, err := st.UpsertUserByGoogleSub(ctx, store.User{ID: "u1", GoogleSub: "sub1", Email: "dev@test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, err := authSrv.MintAccessToken(u, "mcp")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rt := &blockingRuntime{}
+	b := broker.New(st, rt, broker.Config{DefaultWorkspace: "/workspace", IdleTTL: 30 * time.Minute})
+	mcpHandler := authSrv.RequireAuth(NewHandler(b, authSrv.PublicURL()))
+
+	initRes, err := b.InitWorkspace(ctx, u, "sandbox", "", "", "Test running", "")
+	if err != nil {
+		t.Fatalf("init_workspace: %v", err)
+	}
+	sid := initRes.Snapshot.SessionID
+
+	subCh, unsub := b.Events().Subscribe(u.ID)
+	defer unsub()
+
+	// 1. Fast run_command (< delay) emits only a single completed tool_call (Running=false).
+	rec := postRPC(t, mcpHandler, tok, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_command","arguments":{"session_id":"`+sid+`","command":"echo fast"}}}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("fast run_command failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var ev protocol.UIStreamEvent
+	select {
+	case ev = <-subCh:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for fast tool_call event")
+	}
+	tc, ok := ev.Payload.(protocol.ToolCallLog)
+	if !ok || tc.Running || tc.ToolName != "run_command" {
+		t.Fatalf("expected completed tool_call for fast command, got %+v", ev)
+	}
+
+	// 2. Slow run_command (> delay) emits Running=true, appears in GetSessionTimeline, then emits Running=false with the same ID.
+	rt.blockCh = make(chan struct{})
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		done <- postRPC(t, mcpHandler, tok, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"run_command","arguments":{"session_id":"`+sid+`","command":"sleep 5"}}}`)
+	}()
+
+	var runningCall protocol.ToolCallLog
+	select {
+	case ev = <-subCh:
+		runningCall, ok = ev.Payload.(protocol.ToolCallLog)
+		if !ok || !runningCall.Running || runningCall.ToolName != "run_command" {
+			t.Fatalf("expected running tool_call after delay, got %+v", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for running tool_call event")
+	}
+
+	tl, err := b.GetSessionTimeline(ctx, u.ID, sid)
+	if err != nil {
+		t.Fatalf("GetSessionTimeline: %v", err)
+	}
+	foundRunning := false
+	for _, c := range tl.ToolCalls {
+		if c.ID == runningCall.ID && c.Running {
+			foundRunning = true
+		}
+	}
+	if !foundRunning {
+		t.Fatalf("expected running call %s in GetSessionTimeline, got %+v", runningCall.ID, tl.ToolCalls)
+	}
+
+	close(rt.blockCh)
+	rec = <-done
+	if rec.Code != http.StatusOK {
+		t.Fatalf("slow run_command failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	select {
+	case ev = <-subCh:
+		completed, ok := ev.Payload.(protocol.ToolCallLog)
+		if !ok || completed.Running || completed.ID != runningCall.ID {
+			t.Fatalf("expected completed tool_call matching ID %s, got %+v", runningCall.ID, ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for completed tool_call event")
+	}
+	if len(b.RunningToolCalls(sid)) != 0 {
+		t.Fatalf("expected running calls cleared after completion")
+	}
+
+	// 3. A slow run_command that panics still replaces its running row with a failed result.
+	rt.blockCh = make(chan struct{})
+	rt.panics = true
+	go func() {
+		defer func() { _ = recover() }()
+		postRPC(t, mcpHandler, tok, `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"run_command","arguments":{"session_id":"`+sid+`","command":"boom"}}}`)
+	}()
+	select {
+	case ev = <-subCh:
+		runningCall, ok = ev.Payload.(protocol.ToolCallLog)
+		if !ok || !runningCall.Running {
+			t.Fatalf("expected running tool_call before panic, got %+v", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for running tool_call before panic")
+	}
+	close(rt.blockCh)
+	select {
+	case ev = <-subCh:
+		failed, ok := ev.Payload.(protocol.ToolCallLog)
+		if !ok || failed.Running || !failed.IsError || failed.ID != runningCall.ID {
+			t.Fatalf("expected failed tool_call matching ID %s after panic, got %+v", runningCall.ID, ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for failed tool_call after panic")
+	}
+	if len(b.RunningToolCalls(sid)) != 0 {
+		t.Fatalf("expected running calls cleared after panic")
+	}
+}

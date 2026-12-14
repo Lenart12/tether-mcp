@@ -37,7 +37,7 @@ export function WorkGroupView({
     <div className="work-group">
       <button className="work-toggle" onClick={() => setOpen((v) => !v)}>
         <span className="ellipsis">
-          Worked for {formatDuration(totalMs)}
+          {calls.some((c) => c.running) ? "Working" : `Worked for ${formatDuration(totalMs)}`}
           {summary && ` · ${summary}`}
         </span>
         <ChevronRight size={14} className={`chev ${open ? "open" : ""}`} />
@@ -202,7 +202,7 @@ function ToolCallRow({
   let target = "";
   let exitCode = 0;
   if (call.tool_name === "run_command") {
-    verb = "Ran";
+    verb = call.running ? "Running" : "Ran";
     target = String(args.command || "");
     const m = (call.output || "").match(/exit=(-?\d+)/);
     exitCode = m ? Number(m[1]) : call.is_error ? 1 : 0;
@@ -222,12 +222,18 @@ function ToolCallRow({
             {target}
           </span>
         )}
-        {exitCode !== 0 ? <span className="tool-error">Exit code {exitCode}</span> : error}
+        {call.running ? (
+          <span className="dot green pulse" title="running" />
+        ) : exitCode !== 0 ? (
+          <span className="tool-error">Exit code {exitCode}</span>
+        ) : (
+          error
+        )}
         {chevron}
       </button>
       <Collapse open={expanded}>
         <div className="term">
-          <pre className="term-body">{call.output || "No output"}</pre>
+          <pre className="term-body">{call.output || (call.running ? "Running…" : "No output")}</pre>
         </div>
       </Collapse>
     </div>
