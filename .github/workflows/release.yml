@@ -87,9 +87,11 @@ jobs:
             libwebkit2gtk-4.1-dev \
             libayatana-appindicator3-dev \
             pkg-config \
+            msitools \
             zip \
             file
           go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.49.2
+          go install github.com/tc-hib/go-winres@v0.3.3
           curl -fsSL -o /tmp/appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
           chmod +x /tmp/appimagetool
 
@@ -152,8 +154,13 @@ jobs:
             rm -f dist/tether-broker
           done
 
-          # Windows desktop tether-host.exe (amd64)
-          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -tags "desktop,production" -ldflags "-H windowsgui ${LDFLAGS}" -o dist/tether-host.exe ./cmd/host
+          # Windows desktop tether-host.exe (amd64): .msi installer and portable .zip
+          # Omit -s -w on Windows to avoid Defender/AV false positives on stripped Go binaries.
+          MSI_VERSION=$(echo "${VERSION#v}" | grep -oE '^[0-9]+\.[0-9]+\.[0-9]+' || echo "0.0.0")
+          WIN_LDFLAGS="-H windowsgui -X ${VER_PKG}.Version=${VERSION} -X ${VER_PKG}.Commit=${COMMIT:0:12} -X ${VER_PKG}.Date=${BUILD_DATE}"
+          (cd cmd/host && go-winres make --arch amd64 --product-version "${MSI_VERSION}.0" --file-version "${MSI_VERSION}.0")
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -tags "desktop,production" -ldflags "${WIN_LDFLAGS}" -o dist/tether-host.exe ./cmd/host
+          wixl --arch x64 -D Version="${MSI_VERSION}" -D ExePath=dist/tether-host.exe -D IconPath=cmd/host/assets/icon.ico -o dist/tether-host-windows-amd64.msi deploy/tether-host.wxs
           (cd dist && zip -q tether-host-windows-amd64.zip tether-host.exe)
           rm -f dist/tether-host.exe
 

@@ -1,4 +1,4 @@
-import { Copy } from "lucide-react";
+import { AlertTriangle, Copy } from "lucide-react";
 import type { UserProfile } from "../api";
 
 const ONBOARDING_PROMPT =
@@ -30,6 +30,12 @@ export function ConnectGemini({
             <Copy size={12} /> Copy
           </button>
         </div>
+      </div>
+      <div className="banner" role="note">
+        <AlertTriangle size={16} />
+        <span className="small">
+          Google currently requires Gemini&apos;s interface and account language to be set to <strong>English</strong> to add custom MCP connectors.
+        </span>
       </div>
       <ol className="steps">
         <li>In Gemini, open More → Customize → Connectors, choose + Custom and paste this URL.</li>

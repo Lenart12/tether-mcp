@@ -6,7 +6,9 @@ COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo none)
 BUILD_DATE ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 
 VER_PKG := github.com/Lenart12/tether-mcp/internal/version
-LDFLAGS := -s -w -X $(VER_PKG).Version=$(VERSION) -X $(VER_PKG).Commit=$(COMMIT) -X $(VER_PKG).Date=$(BUILD_DATE)
+VERSION_LDFLAGS := -X $(VER_PKG).Version=$(VERSION) -X $(VER_PKG).Commit=$(COMMIT) -X $(VER_PKG).Date=$(BUILD_DATE)
+LDFLAGS := -s -w $(VERSION_LDFLAGS)
+WIN_LDFLAGS := -H windowsgui $(VERSION_LDFLAGS)
 
 build-web:
 	cd web && ([ -d node_modules ] || npm ci) && npm run build && touch dist/.gitkeep
@@ -18,7 +20,7 @@ build-host: build-web
 	go build -trimpath -tags "$(HOST_TAGS)" -ldflags "$(LDFLAGS)" -o bin/tether-host ./cmd/host
 
 build-host-windows: build-web
-	GOOS=windows GOARCH=amd64 go build -trimpath -tags "desktop,production" -ldflags "-H windowsgui $(LDFLAGS)" -o bin/tether-host.exe ./cmd/host
+	GOOS=windows GOARCH=amd64 go build -trimpath -tags "desktop,production" -ldflags "$(WIN_LDFLAGS)" -o bin/tether-host.exe ./cmd/host
 
 build-host-macos: build-web
 	CGO_LDFLAGS="-framework UniformTypeIdentifiers" go build -trimpath -tags "desktop,production" -ldflags "$(LDFLAGS)" -o bin/tether-host ./cmd/host

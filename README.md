@@ -94,6 +94,8 @@ curl -fsS https://tether.example.com/healthz
 
 ## Connecting an MCP Client (e.g. Gemini)
 
+> **Note:** Google currently requires Gemini's language to be set to **English** to add custom MCP connectors.
+
 1. Open `https://tether.example.com` and sign in.
 2. Add the MCP server URL in your client:
    ```
@@ -114,7 +116,9 @@ Download the latest release for your OS from [GitHub Releases](https://github.co
   - `Tether-x86_64.AppImage` (universal single-file executable)
   - `tether-host-linux-amd64.tar.gz` (portable binary; requires GTK 3, WebKitGTK 4.1, and Ayatana AppIndicator)
 - **Linux (Headless):** `tether-host-headless-linux-amd64.tar.gz` / `arm64`
-- **Windows:** `tether-host-windows-amd64.zip` (`tether-host.exe`, uses built-in WebView2)
+- **Windows:**
+  - `tether-host-windows-amd64.msi` (installer, uses built-in WebView2)
+  - `tether-host-windows-amd64.zip` (portable `tether-host.exe`)
 - **macOS:** `Tether-darwin-arm64.zip` (`Tether.app`)
 
 > **macOS note:** Release builds of `Tether.app` are currently unsigned. On first launch, right-click `Tether.app` → **Open** (or remove the quarantine attribute with `xattr -dr com.apple.quarantine Tether.app`).
