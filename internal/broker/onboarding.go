@@ -64,6 +64,8 @@ func sessionGuide(kind protocol.TargetKind) []string {
 	}
 	if kind == protocol.TargetHost {
 		g = append(g, "This is the user's own computer: it is reachable only while the Tether desktop app is running there. If it goes offline, ask the user to open the app.")
+	} else {
+		g = append(g, "Preinstalled tools: node/npm, python3/uv/uvx, gh, git, jq, yq, rg, fd, sqlite3, pdftotext, make, and standard Linux CLI tools. Extra packages can be installed via apt-get, uv/uvx, or npm/npx; put persistent setup in .tether/setup.sh so it re-runs after idle sleep.")
 	}
 	return g
 }

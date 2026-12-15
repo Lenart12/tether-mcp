@@ -1,4 +1,4 @@
-FROM debian:trixie-slim
+FROM node:24-trixie-slim
 
 ARG VERSION=dev
 ARG COMMIT=none
@@ -16,20 +16,46 @@ ENV DEBIAN_FRONTEND=noninteractive \
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     bash \
+    bc \
     ca-certificates \
     curl \
+    dnsutils \
     fd-find \
+    file \
+    gawk \
+    gh \
     git \
+    gnupg \
+    iproute2 \
+    iputils-ping \
     jq \
+    less \
+    lsof \
+    make \
+    nano \
+    netcat-openbsd \
     openssh-client \
+    patch \
+    poppler-utils \
+    procps \
     python3 \
-    python3-pip \
-    python3-venv \
     ripgrep \
+    rsync \
+    sqlite3 \
+    strace \
+    tree \
     unzip \
     vim-tiny \
+    wget \
+    xxd \
+    xz-utils \
+    zip \
+    zstd \
     && ln -sf /usr/bin/fdfind /usr/local/bin/fd \
     && rm -rf /var/lib/apt/lists/*
+
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /usr/local/bin/
+COPY --from=mikefarah/yq:4 /usr/bin/yq /usr/local/bin/yq
 
 RUN mkdir -p /workspace /tmp/tether-spill /root/.agents/skills /root/.gemini/skills /root/.gemini/config/rules /root/.gemini/config/plugins
 

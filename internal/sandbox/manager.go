@@ -297,6 +297,7 @@ func (m *Manager) Spawn(ctx context.Context, opts SpawnOptions) (*SpawnResult, e
 			&container.HostConfig{
 				Mounts:      mounts,
 				CapDrop:     []string{"ALL"},
+				CapAdd:      []string{"CHOWN", "DAC_OVERRIDE", "FOWNER", "SETUID", "SETGID"},
 				SecurityOpt: []string{"no-new-privileges:true"},
 				Resources: container.Resources{
 					Memory:    m.cfg.MemoryMB * 1024 * 1024,
