@@ -27,12 +27,31 @@ flowchart LR
 - **Cloud Sandboxes:** Ephemeral scratch containers (auto-reaped on idle) and persistent named workspaces under `/workspace`.
 - **Paired Desktop Hosts (`tether-host`):** Cross-platform desktop app (Linux, Windows, macOS) with system tray, sleep prevention, folder picker, and headless (`--no-ui`) mode.
 - **Live Web & Desktop UI:** Real-time session timeline, reviewable file diffs, interactive background task controls, workspace file browser/download, and session handoff cards.
+- **Standalone Mode:** Run Tether on a single computer without setting up a separate server.
+- **Folder Access Controls:** Choose exactly which folders the AI can read or change, and optionally turn off its ability to run commands.
+- **Dangerous Command Protection:** Commands that could wipe a disk or shut down a machine are paused until you approve them.
+- **Images & Documents:** The AI can look at images and read PDF, Word, and Excel files.
+- **Smarter Editing:** Several changes to a file can be made in one step, with helpful hints when an edit doesn't match.
 - **Skills & Rules Sync:** Watches local `~/.agents/skills`, `~/.gemini/skills`, `~/.gemini/config/rules`, and `~/.gemini/config/plugins` and syncs them to cloud sandboxes.
 - **Post-Quantum Safe Auth & Transport:** Uses ML-DSA-87 host identities, HS512/SHA-512 tokens, and TLS 1.3 with ML-KEM hybrid key exchange.
 
 ---
 
+## Quickstart: Standalone (One Computer)
+
+The fastest way to try Tether. No server, Docker, or Google OAuth setup needed.
+
+1. [Install `tether-host`](#installing--pairing-tether-host) and open it.
+2. Choose **Standalone** on the connect screen (or run `tether-host --standalone`).
+3. Add the MCP server URL shown in the app to your AI assistant, and approve the sign-in by entering the one-time code the app shows you.
+
+Online assistants such as Gemini need to reach your computer over HTTPS. Expose it with something like Tailscale Funnel or ngrok, and enter that public address in the app (or pass `--public-url`). Cloud sandboxes aren't available in this mode.
+
+---
+
 ## Quickstart: Self-Hosting `tether-broker`
+
+For multiple computers, cloud sandboxes, or a shared team setup.
 
 ### 1. Prerequisites
 
@@ -131,6 +150,12 @@ Download the latest release for your OS from [GitHub Releases](https://github.co
    tether-host --no-ui --broker https://tether.example.com --pair-code XXXX-XXXX --workspaces ~/src
    ```
 
+### Choosing What the AI Can Access
+
+By default, the AI can only see and change files inside the folders you share with it. In **Settings** you can add more folders and mark each one as read-only or editable, or switch to full access.
+
+Folder rules apply to file reading and editing, not to commands the AI runs. To stop the AI from running commands on your computer altogether, turn off **Allow shell** in Settings.
+
 ---
 
 ## Configuration Reference
@@ -161,7 +186,7 @@ Download the latest release for your OS from [GitHub Releases](https://github.co
 
 ### `tether-host` CLI Flags
 
-Run `tether-host --help` for all flags. Key flags include `--broker`, `--pair-code`, `--name`, `--workspaces`, `--default-workspace`, `--sleep-mode` (`off|while_active|always`), `--no-ui`, `--install-desktop`, and `--version`.
+Run `tether-host --help` for all flags. Key flags include `--broker`, `--pair-code`, `--name`, `--workspaces`, `--default-workspace`, `--security-mode` (`jailed|full`), `--allow-shell`, `--sleep-mode` (`off|while_active|always`), `--no-ui`, `--standalone`, `--listen`, `--public-url`, `--data-dir`, `--allowed-email`, `--install-desktop`, and `--version`.
 
 ---
 
