@@ -21,6 +21,7 @@ export interface UserProfile {
   last_selection?: LastSelection;
   dev_auth: boolean;
   google_oidc: boolean;
+  standalone?: boolean;
   public_url?: string;
   mcp_url?: string;
 }
@@ -30,6 +31,7 @@ export interface AuthProbe {
   user?: UserProfile;
   dev_auth_enabled: boolean;
   google_oidc: boolean;
+  local_auth?: boolean;
 }
 
 export interface WorkspaceInfo {
@@ -173,6 +175,20 @@ export interface UserNotification {
   created_at: string;
 }
 
+export interface PendingApproval {
+  id: string;
+  user_id: string;
+  session_id: string;
+  target: string;
+  cwd: string;
+  command: string;
+  rule_id: string;
+  reason: string;
+  status: "pending" | "approved" | "denied";
+  created_at: string;
+  expires_at: string;
+}
+
 export interface SessionTimeline {
   session: SessionInfo;
   tool_calls: ToolCallLog[];
@@ -191,7 +207,9 @@ export interface UIStreamEvent<T = unknown> {
     | "user_notification"
     | "session_updated"
     | "task_updated"
-    | "host_updated";
+    | "host_updated"
+    | "approval_requested"
+    | "approval_resolved";
   session_id?: string;
   payload: T;
   timestamp: string;
@@ -232,6 +250,7 @@ export async function probeAuth(): Promise<AuthProbe> {
     authenticated: false,
     dev_auth_enabled: Boolean(data.dev_auth_enabled),
     google_oidc: Boolean(data.google_oidc),
+    local_auth: Boolean(data.local_auth),
   };
 }
 
@@ -306,6 +325,11 @@ export const api = {
       { method: "DELETE" },
     ),
   getHandoffs: () => reqJSON<{ handoffs: HandoffCard[] }>("/api/handoffs"),
+  getApprovals: () => reqJSON<{ approvals: PendingApproval[] }>("/api/approvals"),
+  approveCommand: (id: string) =>
+    reqJSON<PendingApproval>(`/api/approvals/${encodeURIComponent(id)}/approve`, { method: "POST" }),
+  denyCommand: (id: string) =>
+    reqJSON<{ ok: boolean }>(`/api/approvals/${encodeURIComponent(id)}/deny`, { method: "POST" }),
   getWorkspaceFiles: (name: string, subPath = "") =>
     reqJSON<{ workspace: string; path: string; entries: WorkspaceFileEntry[] }>(
       `/api/workspaces/${encodeURIComponent(name)}/files?path=${encodeURIComponent(subPath)}`
@@ -318,6 +342,18 @@ export const api = {
 
 export function fetchUpdateStatus(force = false): Promise<UpdateInfo> {
   return api.getUpdateStatus(force);
+}
+
+export function fetchApprovals(): Promise<PendingApproval[]> {
+  return api.getApprovals().then((r) => r.approvals || []);
+}
+
+export function approveCommand(id: string): Promise<PendingApproval> {
+  return api.approveCommand(id);
+}
+
+export function denyCommand(id: string): Promise<{ ok: boolean }> {
+  return api.denyCommand(id);
 }
 
 export function triggerBrowserNotification(title: string, body: string) {

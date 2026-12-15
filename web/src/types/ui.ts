@@ -17,12 +17,15 @@ export interface SplitTab {
   title: string;
   path?: string;
   taskId?: string;
+  reviewId?: string;
   diffText?: string;
   content?: string;
+  note?: string;
   loading?: boolean;
 }
 
 export type StreamBlock =
   | { kind: "work_group"; id: string; calls: ToolCallLog[]; totalMs: number }
   | { kind: "notify"; id: string; message: string; level: string; paths: string[]; blocked: boolean }
-  | { kind: "handoff"; id: string; handoffId: string };
+  | { kind: "handoff"; id: string; handoffId: string }
+  | { kind: "changes"; id: string; files: DiffFile[] };

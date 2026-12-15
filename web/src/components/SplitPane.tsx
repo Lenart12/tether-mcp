@@ -1,9 +1,11 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { Copy, Download, FileCode2, FileDiff, Send, Square, SquareTerminal, X } from "lucide-react";
+import { ChevronRight, Copy, Download, FileDiff, PanelRightClose, Send, Square, SquareTerminal, X } from "lucide-react";
 import type { TaskInfo } from "../api";
 import type { DiffFile, SplitTab } from "../types/ui";
-import { baseName, taskDotClass } from "../utils/format";
+import { taskDotClass } from "../utils/format";
 import { DiffCodeViewer, PlainCodeViewer } from "./CodeViewer";
+import { Collapse } from "./Collapse";
+import { FileIcon, FileLabel } from "./FileIcon";
 
 export function SplitPane({
   tabs,
@@ -14,7 +16,7 @@ export function SplitPane({
   workspaceName,
   onSelectTab,
   onCloseTab,
-  onOpenDiff,
+  onClosePane,
   onCopy,
   onDownloadFile,
   onSendTaskInput,
@@ -28,7 +30,7 @@ export function SplitPane({
   workspaceName?: string;
   onSelectTab: (id: string) => void;
   onCloseTab: (id: string) => void;
-  onOpenDiff: (df: DiffFile) => void;
+  onClosePane: () => void;
   onCopy: (text: string, label?: string) => void;
   onDownloadFile: (workspace: string, relPath: string) => void;
   onSendTaskInput: (taskId: string, input: string) => Promise<void>;
@@ -40,24 +42,29 @@ export function SplitPane({
 
   return (
     <aside className={`split-pane ${closing ? "closing" : ""}`}>
-      <div className="split-tabs">
-        {tabs.map((tab) => (
-          <div key={tab.id} className={`split-tab ${tab.id === activeTab.id ? "active" : ""}`}>
-            <button onClick={() => onSelectTab(tab.id)} title={tab.path}>
-              {tab.kind === "tasks" ? (
-                <SquareTerminal size={13} />
-              ) : tab.kind === "file" ? (
-                <FileCode2 size={13} />
-              ) : (
-                <FileDiff size={13} />
-              )}
-              {tab.title}
-            </button>
-            <button onClick={() => onCloseTab(tab.id)} title="Close">
-              <X size={12} />
-            </button>
-          </div>
-        ))}
+      <div className="split-tabs-bar">
+        <div className="split-tabs">
+          {tabs.map((tab) => (
+            <div key={tab.id} className={`split-tab ${tab.id === activeTab.id ? "active" : ""}`}>
+              <button onClick={() => onSelectTab(tab.id)} title={tab.path}>
+                {tab.kind === "tasks" ? (
+                  <SquareTerminal size={13} />
+                ) : tab.kind === "review" ? (
+                  <FileDiff size={13} />
+                ) : (
+                  <FileIcon path={tab.path!} />
+                )}
+                {tab.title}
+              </button>
+              <button onClick={() => onCloseTab(tab.id)} title="Close">
+                <X size={12} />
+              </button>
+            </div>
+          ))}
+        </div>
+        <button className="icon-btn" onClick={onClosePane} title="Close side pane">
+          <PanelRightClose size={14} />
+        </button>
       </div>
 
       {activeTab.kind === "tasks" ? (
@@ -72,13 +79,7 @@ export function SplitPane({
       ) : activeTab.kind === "review" ? (
         <div className="split-body">
           {changedFiles.map((df) => (
-            <button key={df.path} className="list-row" onClick={() => onOpenDiff(df)}>
-              <span className="grow small ellipsis" title={df.path}>
-                {baseName(df.path)}
-              </span>
-              <span className="diff-add">+{df.added}</span>
-              <span className="diff-del">-{df.removed}</span>
-            </button>
+            <ReviewFile key={df.path} file={df} />
           ))}
         </div>
       ) : (
@@ -87,6 +88,7 @@ export function SplitPane({
             <span className="grow ellipsis muted" title={activeTab.path}>
               {activeTab.path}
             </span>
+            {activeTab.note && <span className="faint">{activeTab.note}</span>}
             <button className="icon-btn" title="Copy path" onClick={() => onCopy(activeTab.path!, "Path copied")}>
               <Copy size={13} />
             </button>
@@ -106,14 +108,31 @@ export function SplitPane({
                 Loading…
               </div>
             ) : activeTab.kind === "diff" ? (
-              <DiffCodeViewer text={activeTab.diffText || ""} />
+              <DiffCodeViewer text={activeTab.diffText || ""} path={activeTab.path} />
             ) : (
-              <PlainCodeViewer text={activeTab.content || ""} />
+              <PlainCodeViewer text={activeTab.content || ""} path={activeTab.path} />
             )}
           </div>
         </>
       )}
     </aside>
+  );
+}
+
+function ReviewFile({ file }: { file: DiffFile }) {
+  const [open, setOpen] = useState(true);
+  return (
+    <div className="review-file">
+      <button className="review-file-head" title={file.path} aria-expanded={open} onClick={() => setOpen((v) => !v)}>
+        <FileLabel path={file.path} />
+        <span className="diff-add">+{file.added}</span>
+        <span className="diff-del">-{file.removed}</span>
+        <ChevronRight size={14} className={`chev muted ${open ? "open" : ""}`} />
+      </button>
+      <Collapse open={open}>
+        <DiffCodeViewer text={file.diffText} path={file.path} />
+      </Collapse>
+    </div>
   );
 }
 

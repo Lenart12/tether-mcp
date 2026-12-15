@@ -1,11 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   api,
+  approveCommand,
   AuthProbe,
+  denyCommand,
+  fetchApprovals,
   fetchUpdateStatus,
   HandoffCard,
   HostRecord,
   IdleAlertPayload,
+  PendingApproval,
   probeAuth,
   SessionEvent,
   SessionInfo,
@@ -21,10 +25,12 @@ import {
   WorkspaceInfo,
 } from "./api";
 import type { DiffFile, SplitTab, Theme, ViewMode } from "./types/ui";
-import { baseName, buildStreamBlocks, extractChangedFiles, isOpenSession, safeParseArgs } from "./utils/format";
+import { baseName, buildStreamBlocks, extractChangedFiles, isOpenSession, parseViewFile, safeParseArgs } from "./utils/format";
 import { Sidebar } from "./components/Sidebar";
 import { Topbar } from "./components/Topbar";
 import { TitleBar } from "./components/TitleBar";
+import { ApprovalBanner } from "./components/ApprovalBanner";
+import { SignInCodeModal } from "./components/SignInCodeBanner";
 import { usePresence } from "./components/Collapse";
 import { SessionStream } from "./components/SessionStream";
 import { SplitPane } from "./components/SplitPane";
@@ -72,6 +78,7 @@ export default function App() {
   const [sessions, setSessions] = useState<SessionInfo[]>([]);
   const [workspaces, setWorkspaces] = useState<WorkspaceInfo[]>([]);
   const [handoffs, setHandoffs] = useState<HandoffCard[]>([]);
+  const [approvals, setApprovals] = useState<PendingApproval[]>([]);
 
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
   const [newPreset, setNewPreset] = useState<NewConversationPreset>({});
@@ -262,12 +269,13 @@ export default function App() {
 
   const loadAll = useCallback(async () => {
     try {
-      const [tRes, hRes, sRes, wRes, hofRes] = await Promise.all([
+      const [tRes, hRes, sRes, wRes, hofRes, appList] = await Promise.all([
         api.getTargets(),
         api.getHosts(),
         api.getSessions(),
         api.getWorkspaces(),
         api.getHandoffs(),
+        fetchApprovals().catch(() => [] as PendingApproval[]),
       ]);
       setTargets(tRes.targets || []);
       setHosts(hRes.hosts || []);
@@ -282,6 +290,7 @@ export default function App() {
       });
       setWorkspaces(wRes.workspaces || []);
       setHandoffs(hofRes.handoffs || []);
+      setApprovals(appList);
     } catch (err) {
       showToast(`Couldn't load data: ${(err as Error).message}`);
     }
@@ -596,6 +605,21 @@ export default function App() {
             .catch(() => {});
           break;
         }
+
+        case "approval_requested": {
+          const rec = ev.payload as PendingApproval;
+          setApprovals((prev) => [...prev.filter((a) => a.id !== rec.id), rec]);
+          if (!desktopMode) {
+            triggerBrowserNotification("Command approval required", `${rec.reason}: ${rec.command.slice(0, 120)}`);
+          }
+          break;
+        }
+
+        case "approval_resolved": {
+          const rec = ev.payload as PendingApproval;
+          setApprovals((prev) => prev.filter((a) => a.id !== rec.id));
+          break;
+        }
       }
     },
     [desktopMode, loadAll, loadTimeline, markUnread],
@@ -644,6 +668,8 @@ export default function App() {
       "user_notification",
       "handoff",
       "host_updated",
+      "approval_requested",
+      "approval_resolved",
     ];
     for (const t of eventTypes) {
       es.addEventListener(t, parseAndDispatch);
@@ -673,9 +699,10 @@ export default function App() {
     [showToast],
   );
 
-  const openReviewTab = useCallback(() => {
+  const openReviewTab = useCallback((reviewId: string) => {
+    const tab: SplitTab = { id: "review", kind: "review", title: "Changes", reviewId };
     setSplitTabs((prev) =>
-      prev.some((t) => t.id === "review") ? prev : [{ id: "review", kind: "review", title: "Changes" }, ...prev],
+      prev.some((t) => t.id === "review") ? prev.map((t) => (t.id === "review" ? tab : t)) : [tab, ...prev],
     );
     setActiveSplitTabId("review");
   }, []);
@@ -700,14 +727,14 @@ export default function App() {
     const tab: SplitTab = { id, kind: "file", title: baseName(filePath), path: filePath, loading: true };
     setSplitTabs((prev) => (prev.some((t) => t.id === id) ? prev.map((t) => (t.id === id ? tab : t)) : [...prev, tab]));
     setActiveSplitTabId(id);
-    let content: string;
+    let file: { content: string; note?: string };
     try {
-      content = (await api.getSessionFile(sessionId, filePath)).content;
+      file = parseViewFile((await api.getSessionFile(sessionId, filePath)).content);
     } catch (err) {
-      content = `Couldn't load this file: ${(err as Error).message}`;
+      file = { content: `Couldn't load this file: ${(err as Error).message}` };
     }
     if (selectedSessionIdRef.current !== sessionId) return;
-    setSplitTabs((prev) => prev.map((t) => (t.id === id ? { ...t, loading: false, content } : t)));
+    setSplitTabs((prev) => prev.map((t) => (t.id === id ? { ...t, loading: false, ...file } : t)));
   }, []);
 
   const closeSplitTab = useCallback((id: string) => {
@@ -716,6 +743,11 @@ export default function App() {
       setActiveSplitTabId((cur) => (cur === id ? (next[next.length - 1]?.id ?? null) : cur));
       return next;
     });
+  }, []);
+
+  const closeSplitPane = useCallback(() => {
+    setSplitTabs([]);
+    setActiveSplitTabId(null);
   }, []);
 
   const downloadFile = useCallback(
@@ -805,6 +837,11 @@ export default function App() {
   }, [unclaimedHandoffs]);
   const changedFiles = useMemo(() => (timeline ? extractChangedFiles(timeline.tool_calls) : []), [timeline]);
   const streamBlocks = useMemo(() => (timeline ? buildStreamBlocks(timeline.tool_calls) : []), [timeline]);
+  const reviewId = splitTabs.find((t) => t.id === "review")?.reviewId;
+  const reviewFiles = useMemo(() => {
+    const block = streamBlocks.find((b) => b.id === reviewId);
+    return block?.kind === "changes" ? block.files : [];
+  }, [streamBlocks, reviewId]);
   const activeSplitTab = splitTabs.find((t) => t.id === activeSplitTabId) || null;
   const rememberSelection = useCallback((target: string, workspace?: string) => {
     if (!target) return;
@@ -850,6 +887,7 @@ export default function App() {
         <TitleBar desktop={desktopMode} onToggleSidebar={inApp ? () => setSidebarOpen((v) => !v) : undefined} />
       )}
       {body}
+      {desktopMode && <SignInCodeModal authCode={hostStatus?.local_auth_code} onCopy={copyText} />}
       {toast && <div className="toast">{toast}</div>}
     </div>
   );
@@ -889,11 +927,17 @@ export default function App() {
   }
   if (!auth.authenticated || !auth.user) {
     return frame(
-      <LoginScreen devAuthEnabled={auth.dev_auth_enabled} googleOIDC={auth.google_oidc} onLoggedIn={checkAuth} />,
+      <LoginScreen
+        devAuthEnabled={auth.dev_auth_enabled}
+        googleOIDC={auth.google_oidc}
+        localAuth={auth.local_auth}
+        onLoggedIn={checkAuth}
+      />,
     );
   }
 
   const user = auth.user;
+  const standalone = Boolean(user.standalone);
   const serverUrl = (desktopMode ? hostStatus?.broker_web_url : "") || window.location.origin;
   const currentSession = timeline?.session || sessions.find((s) => s.id === selectedSessionId) || null;
   const sessionsById = Object.fromEntries(sessions.map((s) => [s.id, s]));
@@ -932,12 +976,13 @@ export default function App() {
         onCopy={copyText}
       />
     );
-  } else if (viewMode === "machines") {
+  } else if (viewMode === "machines" && !standalone) {
     main = (
       <MachinesView
         targets={targets}
         hosts={hosts}
         localHostId={desktopMode ? hostStatus?.host_id : undefined}
+        standalone={standalone}
         serverUrl={serverUrl}
         onCreatePairingCode={async () => {
           try {
@@ -960,6 +1005,7 @@ export default function App() {
         targets={targets}
         localHostId={desktopMode ? hostStatus?.host_id : undefined}
         desktopMode={desktopMode}
+        standalone={standalone}
         selectedWs={selectedWs}
         wsPath={wsPath}
         wsEntries={wsEntries}
@@ -1008,6 +1054,12 @@ export default function App() {
         }}
         onLogout={async () => {
           try {
+            if (desktopMode) {
+              if (!window.confirm("Disconnect this computer? You'll need a new pairing code to reconnect.")) return;
+              await desktopHost.disconnect();
+              setAuth(null);
+              return;
+            }
             await api.logout();
             await checkAuth();
           } catch (err) {
@@ -1017,6 +1069,7 @@ export default function App() {
         desktopMode={desktopMode}
         serverUrl={serverUrl}
         hostConfig={hostConfig}
+        localAuthCode={desktopMode ? hostStatus?.local_auth_code : null}
         onHostConfigSaved={setHostConfig}
         onShowToast={showToast}
         onCopy={copyText}
@@ -1061,12 +1114,12 @@ export default function App() {
             tabs={splitTabs}
             activeTab={shownSplitTab}
             closing={!activeSplitTab}
-            changedFiles={changedFiles}
+            changedFiles={reviewFiles}
             tasks={timeline?.tasks || []}
             workspaceName={sessionWorkspace}
             onSelectTab={setActiveSplitTabId}
             onCloseTab={closeSplitTab}
-            onOpenDiff={openDiffTab}
+            onClosePane={closeSplitPane}
             onCopy={copyText}
             onDownloadFile={(ws, p) => void downloadFile(ws, p)}
             onSendTaskInput={async (tid, input) => {
@@ -1113,6 +1166,7 @@ export default function App() {
     <div className="app-shell">
       <Sidebar
         collapsed={!sidebarOpen}
+        standalone={standalone}
         updateVersion={
           updateInfo?.update_available &&
           updateInfo.latest_version &&
@@ -1186,6 +1240,30 @@ export default function App() {
           session={currentSession}
           onCopy={copyText}
           onEndSession={(id) => void endSession(id)}
+        />
+        <ApprovalBanner
+          approvals={approvals}
+          onApprove={async (id) => {
+            try {
+              await approveCommand(id);
+              setApprovals((prev) => prev.filter((a) => a.id !== id));
+              showToast("Command approved");
+            } catch (err) {
+              showToast(`Couldn't approve: ${(err as Error).message}`);
+              // Usually expired or already decided; resync so the stale item disappears.
+              setApprovals(await fetchApprovals().catch(() => [] as PendingApproval[]));
+            }
+          }}
+          onDeny={async (id) => {
+            try {
+              await denyCommand(id);
+              setApprovals((prev) => prev.filter((a) => a.id !== id));
+              showToast("Command denied");
+            } catch (err) {
+              showToast(`Couldn't deny: ${(err as Error).message}`);
+              setApprovals(await fetchApprovals().catch(() => [] as PendingApproval[]));
+            }
+          }}
         />
         {main}
       </div>

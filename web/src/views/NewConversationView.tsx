@@ -149,7 +149,8 @@ export function NewConversationView({
   };
 
   const canCreateProject = isCloud || Boolean(target?.online);
-  const firstName = (user.name || "").split(" ")[0];
+  const rawFirst = (user.name || "").trim().split(/\s+/)[0] || "";
+  const firstName = user.email === "owner@localhost" && rawFirst.toLowerCase() === "local" ? "" : rawFirst;
 
   return (
     <div className="home">

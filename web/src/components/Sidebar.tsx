@@ -51,6 +51,7 @@ export function Sidebar({
   onCopy,
   onEnd,
   collapsed: hidden,
+  standalone,
   updateVersion,
   onOpenUpdate,
   onDismissUpdate,
@@ -73,6 +74,7 @@ export function Sidebar({
   onCopy: (text: string, label?: string) => void;
   onEnd: (id: string) => void;
   collapsed: boolean;
+  standalone?: boolean;
   updateVersion?: string;
   onOpenUpdate?: () => void;
   onDismissUpdate?: () => void;
@@ -292,17 +294,19 @@ export function Sidebar({
             </span>
           )}
         </button>
-        <button
-          className={`nav-item ${viewMode === "machines" ? "active" : ""}`}
-          onClick={() => onSelectView("machines")}
-        >
-          <Laptop size={15} /> Machines
-          {pendingHostsCount > 0 && (
-            <span className="badge" title="Waiting for approval">
-              {pendingHostsCount}
-            </span>
-          )}
-        </button>
+        {!standalone && (
+          <button
+            className={`nav-item ${viewMode === "machines" ? "active" : ""}`}
+            onClick={() => onSelectView("machines")}
+          >
+            <Laptop size={15} /> Machines
+            {pendingHostsCount > 0 && (
+              <span className="badge" title="Waiting for approval">
+                {pendingHostsCount}
+              </span>
+            )}
+          </button>
+        )}
         <button
           className={`nav-item ${viewMode === "workspaces" ? "active" : ""}`}
           onClick={() => onSelectView("workspaces")}

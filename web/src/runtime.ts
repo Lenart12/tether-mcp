@@ -3,6 +3,13 @@ import type { UIStreamEvent, WorkspaceInfo } from "./api";
 import type { UpdateInfo } from "./api";
 
 export type SleepMode = "off" | "while_active" | "always";
+export type SecurityMode = "jailed" | "full";
+export type DirectoryRuleMode = "ro" | "rw";
+
+export interface DirectoryRule {
+  path: string;
+  mode: DirectoryRuleMode;
+}
 
 export interface HostNotificationRecord {
   id: string;
@@ -13,6 +20,11 @@ export interface HostNotificationRecord {
   received_at: string;
 }
 
+export interface LocalAuthCode {
+  code: string;
+  expires_at: string;
+}
+
 export interface HostStatusSnapshot {
   host_id: string;
   host_name: string;
@@ -20,6 +32,7 @@ export interface HostStatusSnapshot {
   identity_path: string;
   broker_url: string;
   broker_web_url?: string;
+  standalone?: boolean;
   default_workspace: string;
   status: string;
   message: string;
@@ -34,6 +47,7 @@ export interface HostStatusSnapshot {
   active_sessions: number;
   workspaces?: WorkspaceInfo[];
   notifications?: HostNotificationRecord[];
+  local_auth_code?: LocalAuthCode | null;
   updated_at: string;
 }
 
@@ -47,6 +61,12 @@ export interface PersistedHostConfig {
   keep_in_tray: boolean;
   start_minimized: boolean;
   sleep_mode: SleepMode;
+  security_mode: SecurityMode;
+  allow_shell: boolean;
+  directory_rules?: DirectoryRule[];
+  standalone?: boolean;
+  standalone_listen?: string;
+  standalone_public_url?: string;
 }
 
 export interface HostConfigView {
@@ -67,6 +87,13 @@ export interface HostConfigPatch {
   keep_in_tray?: boolean;
   start_minimized?: boolean;
   sleep_mode?: SleepMode;
+  security_mode?: SecurityMode;
+  allow_shell?: boolean;
+  directory_rules?: DirectoryRule[];
+  set_directory_rules?: boolean;
+  standalone?: boolean;
+  standalone_listen?: string;
+  standalone_public_url?: string;
   pairing_code?: string;
 }
 
@@ -75,6 +102,9 @@ interface WailsHostBridge {
   GetHostConfig(): Promise<HostConfigView>;
   SaveHostConfig(patch: HostConfigPatch): Promise<HostConfigView>;
   ReconnectHost(): Promise<void>;
+  Disconnect(): Promise<void>;
+  StartStandalone(listenAddr: string, publicURL: string): Promise<void>;
+  DismissLocalAuthCode(): Promise<void>;
   SyncConfigsNow(): Promise<void>;
   TestNotification(): Promise<void>;
   ClearNotifications(): Promise<void>;
@@ -132,6 +162,21 @@ export const desktopHost = {
     const b = getBridge();
     if (!b) return Promise.resolve();
     return b.ReconnectHost();
+  },
+  disconnect: (): Promise<void> => {
+    const b = getBridge();
+    if (!b) return Promise.resolve();
+    return b.Disconnect();
+  },
+  startStandalone: (listenAddr: string, publicURL: string): Promise<void> => {
+    const b = getBridge();
+    if (!b) return Promise.reject(new Error("Desktop host bridge unavailable"));
+    return b.StartStandalone(listenAddr, publicURL);
+  },
+  dismissLocalAuthCode: (): Promise<void> => {
+    const b = getBridge();
+    if (!b) return Promise.resolve();
+    return b.DismissLocalAuthCode();
   },
   syncConfigsNow: (): Promise<void> => {
     const b = getBridge();

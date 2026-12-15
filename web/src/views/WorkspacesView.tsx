@@ -3,7 +3,6 @@ import {
   ChevronRight,
   Cloud,
   Download,
-  FileText,
   Folder,
   FolderOpen,
   FolderPlus,
@@ -14,6 +13,7 @@ import {
   X,
 } from "lucide-react";
 import type { SessionInfo, TargetInfo, WorkspaceFileEntry, WorkspaceInfo } from "../api";
+import { FileIcon } from "../components/FileIcon";
 import { desktopHost } from "../runtime";
 import { formatBytes, formatRelTime, sessionDisplayName } from "../utils/format";
 
@@ -22,6 +22,7 @@ export function WorkspacesView({
   targets,
   localHostId,
   desktopMode,
+  standalone,
   selectedWs,
   wsPath,
   wsEntries,
@@ -40,6 +41,7 @@ export function WorkspacesView({
   targets: TargetInfo[];
   localHostId?: string;
   desktopMode: boolean;
+  standalone?: boolean;
   selectedWs: string | null;
   wsPath: string;
   wsEntries: WorkspaceFileEntry[];
@@ -105,10 +107,15 @@ export function WorkspacesView({
           <div className="page-header">
             <div>
               <h1>Projects</h1>
-              <p>Cloud sandbox folders and local project directories on your paired computers.</p>
+              <p>
+                {standalone
+                  ? "Local project directories on this computer."
+                  : "Cloud sandbox folders and local project directories on your paired computers."}
+              </p>
             </div>
           </div>
 
+          {!standalone && (
           <section className="section">
             <div className="row between">
               <div className="row">
@@ -189,6 +196,7 @@ export function WorkspacesView({
               </div>
             )}
           </section>
+          )}
 
           {hostTargets.map((host) => {
             const hostWorkspaces = host.workspaces || [];
@@ -391,7 +399,7 @@ export function WorkspacesView({
                 </button>
               ) : (
                 <div key={ent.path} className="list-row">
-                  <FileText size={15} className="faint" />
+                  <FileIcon path={ent.name} />
                   <span className="grow ellipsis">{ent.name}</span>
                   <span className="small faint">{formatBytes(ent.size)}</span>
                   <button className="icon-btn" title="Download" onClick={() => onDownloadFile(selectedWs, ent.path)}>

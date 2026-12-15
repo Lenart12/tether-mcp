@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { Fragment, useMemo, useState } from "react";
 import { ChevronRight } from "lucide-react";
 import type { TaskInfo, ToolCallLog } from "../api";
 import type { DiffFile } from "../types/ui";
@@ -10,8 +10,8 @@ import {
   summarizeWorkGroup,
   taskDotClass,
 } from "../utils/format";
-import { DiffCodeViewer } from "./CodeViewer";
 import { Collapse } from "./Collapse";
+import { FileIcon } from "./FileIcon";
 
 export function WorkGroupView({
   calls,
@@ -77,6 +77,19 @@ function ToolCallRow({
   const args = useMemo(() => safeParseArgs(call.arguments), [call.arguments]);
   const chevron = <ChevronRight size={13} className={`chev ${expanded ? "open" : ""}`} />;
   const error = call.is_error && <span className="tool-error">Failed</span>;
+  const errorToggle = call.is_error && (
+    <button className="tool-diff" title="Show error" aria-expanded={expanded} onClick={() => setExpanded((v) => !v)}>
+      {error}
+      {chevron}
+    </button>
+  );
+  const errorDetail = call.is_error && (
+    <Collapse open={expanded}>
+      <div className="term">
+        <pre className="term-body">{call.output || "No output"}</pre>
+      </div>
+    </Collapse>
+  );
 
   if (call.tool_name === "view_file") {
     const p = String(args.path || "");
@@ -86,19 +99,13 @@ function ToolCallRow({
         <div className="tool-head">
           <span className="tool-verb">Read</span>
           <button className="tool-target" title={p} onClick={() => onOpenFile(p)}>
+            <FileIcon path={p} />
             {baseName(p)}
             {range}
           </button>
-          {error}
-          <button className="icon-btn" title="Show output" onClick={() => setExpanded((v) => !v)}>
-            {chevron}
-          </button>
+          {errorToggle}
         </div>
-        <Collapse open={expanded}>
-          <div className="term">
-            <pre className="term-body">{call.output}</pre>
-          </div>
-        </Collapse>
+        {errorDetail}
       </div>
     );
   }
@@ -119,26 +126,24 @@ function ToolCallRow({
       <div className="tool-row">
         <div className="tool-head">
           <span className="tool-verb">{isCreate ? "Created" : "Edited"}</span>
-          <button className="tool-target" title={p} onClick={() => onOpenDiff({ path: p, ...stats, diffText })}>
+          <button className="tool-target" title={p} onClick={() => onOpenFile(p)}>
+            <FileIcon path={p} />
             {baseName(p)}
           </button>
           {call.is_error ? (
-            error
+            errorToggle
           ) : (
-            <>
+            <button
+              className="tool-diff"
+              title="Open diff"
+              onClick={() => onOpenDiff({ path: p, ...stats, diffText })}
+            >
               <span className="diff-add">+{stats.added}</span>
               <span className="diff-del">-{stats.removed}</span>
-            </>
+            </button>
           )}
-          <button className="icon-btn" title="Show diff" onClick={() => setExpanded((v) => !v)}>
-            {chevron}
-          </button>
         </div>
-        <Collapse open={expanded}>
-          <div className="term">
-            <DiffCodeViewer text={diffText} />
-          </div>
-        </Collapse>
+        {errorDetail}
       </div>
     );
   }
@@ -146,11 +151,10 @@ function ToolCallRow({
   const backgroundedId =
     call.tool_name === "run_command" ? (call.output || "").match(/^status=backgrounded task_id=(\S+)/)?.[1] : undefined;
   if (call.tool_name === "manage_task" || backgroundedId) {
-    // start/poll/stop return a TaskInfo snapshot as JSON; send_input and list return their own shapes.
     const out = safeParseArgs(call.output || "");
     const action = backgroundedId ? "run" : String(args.action || "");
     const taskId = backgroundedId || String(args.task_id || out.id || out.task_id || "");
-    const snap = tasks.find((t) => t.id === taskId) || (out.state ? (out as unknown as TaskInfo) : undefined);
+    const snap = tasks.find((t) => t.id === taskId);
     const command = String(args.command || snap?.command || "");
     const verb =
       {
@@ -161,22 +165,32 @@ function ToolCallRow({
         send_input: "Sent input to",
         list: "Listed tasks",
       }[action] || "Checked";
-    let body = call.output || "No output";
-    if (!call.is_error && !backgroundedId) {
-      if (action === "send_input") body = String(args.input || "");
-      else if (action === "list")
-        body = ((out.tasks as TaskInfo[]) || []).map((t) => `${t.state}  ${t.command}`).join("\n") || "No tasks";
-      else if (out.state) body = [out.stdout, out.stderr].filter(Boolean).join("\n") || "No output yet";
+    if (action === "list") {
+      const body = call.is_error
+        ? call.output || "No output"
+        : ((out.tasks as TaskInfo[]) || []).map((t) => `${t.state}  ${t.command}`).join("\n") || "No tasks";
+      return (
+        <div className="tool-row">
+          <button className="tool-head" aria-expanded={expanded} onClick={() => setExpanded((v) => !v)}>
+            <span className="tool-verb">{verb}</span>
+            {error}
+            {chevron}
+          </button>
+          <Collapse open={expanded}>
+            <div className="term">
+              <pre className="term-body">{body}</pre>
+            </div>
+          </Collapse>
+        </div>
+      );
     }
     return (
       <div className="tool-row">
         <div className="tool-head">
           <span className="tool-verb">{verb}</span>
-          {action !== "list" && (
-            <button className="tool-target" title={command || taskId} onClick={() => onOpenTask(taskId || undefined)}>
-              {command || "background task"}
-            </button>
-          )}
+          <button className="tool-target" title={command || taskId} onClick={() => onOpenTask(taskId || undefined)}>
+            {command || "background task"}
+          </button>
           {snap && <span className={taskDotClass(snap)} title={snap.state} />}
           {snap?.state === "stopped" ? (
             <span className="muted">Stopped</span>
@@ -185,15 +199,7 @@ function ToolCallRow({
           ) : (
             error
           )}
-          <button className="icon-btn" title="Show output" onClick={() => setExpanded((v) => !v)}>
-            {chevron}
-          </button>
         </div>
-        <Collapse open={expanded}>
-          <div className="term">
-            <pre className="term-body">{body}</pre>
-          </div>
-        </Collapse>
       </div>
     );
   }
@@ -201,11 +207,15 @@ function ToolCallRow({
   let verb = call.tool_name.replace(/_/g, " ");
   let target = "";
   let exitCode = 0;
+  let cmdCwd = "";
+  let body = call.output || (call.running ? "Running…" : "No output");
   if (call.tool_name === "run_command") {
     verb = call.running ? "Running" : "Ran";
     target = String(args.command || "");
-    const m = (call.output || "").match(/exit=(-?\d+)/);
-    exitCode = m ? Number(m[1]) : call.is_error ? 1 : 0;
+    const parsed = parseCommandOutput(call.output || "");
+    cmdCwd = parsed.cwd || String(args.cwd || "");
+    exitCode = parsed.exitCode ?? (call.is_error ? 1 : 0);
+    body = parsed.body || (call.running ? "Running…" : "No output");
   } else if (call.tool_name === "read_skill") {
     verb = "Read skill";
     target = String(args.name || "");
@@ -215,7 +225,7 @@ function ToolCallRow({
 
   return (
     <div className="tool-row">
-      <button className="tool-head" onClick={() => setExpanded((v) => !v)}>
+      <button className="tool-head" aria-expanded={expanded} onClick={() => setExpanded((v) => !v)}>
         <span className="tool-verb">{verb}</span>
         {target && (
           <span className="tool-target" title={target}>
@@ -233,9 +243,73 @@ function ToolCallRow({
       </button>
       <Collapse open={expanded}>
         <div className="term">
-          <pre className="term-body">{call.output || (call.running ? "Running…" : "No output")}</pre>
+          {call.tool_name === "run_command" && target && <CommandHeader cwd={cmdCwd} command={target} />}
+          <pre className="term-body">{body}</pre>
         </div>
       </Collapse>
     </div>
+  );
+}
+
+function shortHome(cwd: string): string {
+  return cwd.replace(/^\/(?:home|Users)\/[^/]+(?=\/|$)/, "~");
+}
+
+function parseCommandOutput(raw: string): { cwd: string; exitCode: number | null; body: string } {
+  const m = raw.match(/^cwd=([^\n]+?)(?: |\n)exit=(-?\d+)(?:\n|$)/);
+  if (!m) {
+    const exitMatch = raw.match(/exit=(-?\d+)/);
+    return { cwd: "", exitCode: exitMatch ? Number(exitMatch[1]) : null, body: raw };
+  }
+  const cwd = m[1];
+  const exitCode = Number(m[2]);
+  let rest = raw.slice(m[0].length);
+  rest = rest.replace(/^--- stdout[^\n]*---\n/, "");
+  rest = rest.replace(/\n?--- stderr[^\n]*---\n?$/, "");
+  rest = rest.replace(/^\n?--- stderr[^\n]*---\n/, "");
+  return { cwd, exitCode, body: rest };
+}
+
+function CommandHeader({ cwd, command }: { cwd: string; command: string }) {
+  return (
+    <div className="term-cmd">
+      <span className="term-prompt">{cwd ? `${shortHome(cwd)} $` : "$"}</span>
+      <span className="term-cmd-text">{highlightCommand(command)}</span>
+    </div>
+  );
+}
+
+function highlightCommand(cmd: string) {
+  const re = /("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|&&|\|\||[|;\n]|\s+|[^\s"'|;&]+|.)/g;
+  const parts: Array<{ text: string; cls?: string }> = [];
+  let expectCmd = true;
+  for (const m of cmd.matchAll(re)) {
+    const text = m[0];
+    if (/^\s+$/.test(text)) {
+      parts.push({ text });
+      if (text.includes("\n")) expectCmd = true;
+    } else if (text === "&&" || text === "||" || text === "|" || text === ";") {
+      parts.push({ text });
+      expectCmd = true;
+    } else if (text.startsWith('"') || text.startsWith("'")) {
+      parts.push({ text, cls: "term-tok-str" });
+      expectCmd = false;
+    } else if (expectCmd && !/^[A-Za-z_]\w*=/.test(text)) {
+      parts.push({ text, cls: "term-tok-cmd" });
+      expectCmd = false;
+    } else if (/^\d+$/.test(text)) {
+      parts.push({ text, cls: "term-tok-num" });
+    } else {
+      parts.push({ text });
+    }
+  }
+  return parts.map((p, i) =>
+    p.cls ? (
+      <span key={i} className={p.cls}>
+        {p.text}
+      </span>
+    ) : (
+      <Fragment key={i}>{p.text}</Fragment>
+    ),
   );
 }

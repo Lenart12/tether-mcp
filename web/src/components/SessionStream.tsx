@@ -1,8 +1,20 @@
-import React, { useLayoutEffect, useRef, useState } from "react";
-import { AlertTriangle, ArrowUp, Check, ChevronRight, Cloud, Copy, Folder, Laptop } from "lucide-react";
+import React, { useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  AlertTriangle,
+  ArrowUp,
+  Check,
+  ChevronRight,
+  Cloud,
+  Copy,
+  FileDiff,
+  Folder,
+  Laptop,
+  SquareTerminal,
+} from "lucide-react";
 import type { HandoffCard as Handoff, IdleAlertPayload, SessionInfo, SessionTimeline } from "../api";
 import type { DiffFile, StreamBlock } from "../types/ui";
-import { baseName, isOpenSession, machineName, sessionDisplayName, sessionProject } from "../utils/format";
+import { FileIcon, FileLabel } from "./FileIcon";
+import { baseName, isOpenSession, knownTasks, machineName, sessionDisplayName, sessionProject } from "../utils/format";
 import { Collapse } from "./Collapse";
 import { HandoffCard } from "./HandoffCard";
 import { MarkdownBlock } from "./MarkdownBlock";
@@ -37,7 +49,7 @@ export function SessionStream({
   idleAlert?: IdleAlertPayload;
   needsAttention?: boolean;
   onDismissAttention?: () => void;
-  onOpenReview: () => void;
+  onOpenReview: (reviewId: string) => void;
   onOpenDiff: (df: DiffFile) => void;
   onOpenFile: (path: string) => void;
   onSendNote: (note: string) => Promise<void>;
@@ -64,18 +76,8 @@ export function SessionStream({
   const pending = timeline?.pending_events || [];
   const waitingCount = idleAlert?.pending_count || pending.length;
   const waitingTitle = idleAlert?.latest_event?.title || pending[pending.length - 1]?.title;
-  const added = changedFiles.reduce((a, f) => a + f.added, 0);
-  const removed = changedFiles.reduce((a, f) => a + f.removed, 0);
-  const tasks = timeline?.tasks || [];
-  const runningCount = tasks.filter((t) => t.state === "running").length;
-  let lastAttentionIdx = -1;
-  for (let i = streamBlocks.length - 1; i >= 0; i--) {
-    const b = streamBlocks[i];
-    if (b.kind === "notify" && (b.level === "attention" || b.blocked)) {
-      lastAttentionIdx = i;
-      break;
-    }
-  }
+  const runningCount = (timeline?.tasks || []).filter((t) => t.state === "running").length;
+  const tasks = useMemo(() => knownTasks(timeline), [timeline]);
 
   const submitNote = async (e?: React.FormEvent) => {
     e?.preventDefault();
@@ -136,25 +138,6 @@ export function SessionStream({
               if (block.kind === "notify") {
                 return (
                   <div key={block.id} className="stack">
-                    {(block.level === "attention" || block.blocked) && (
-                      <div className="row">
-                        <span
-                          className={`tag fit ${needsAttention && idx === lastAttentionIdx ? "amber" : ""}`}
-                        >
-                          <AlertTriangle size={12} /> Needs your input
-                        </span>
-                        {needsAttention && idx === lastAttentionIdx && onDismissAttention && (
-                          <button type="button" className="btn small ghost" onClick={onDismissAttention}>
-                            <Check size={12} /> Seen
-                          </button>
-                        )}
-                      </div>
-                    )}
-                    {block.level === "done" && (
-                      <span className="tag green fit">
-                        <Check size={12} /> Done
-                      </span>
-                    )}
                     <MarkdownBlock text={block.message} />
                     {block.paths.length > 0 && (
                       <div className="row wrap">
@@ -169,12 +152,23 @@ export function SessionStream({
                               else onOpenFile(p);
                             }}
                           >
+                            <FileIcon path={p} />
                             {baseName(p)}
                           </button>
                         ))}
                       </div>
                     )}
                   </div>
+                );
+              }
+              if (block.kind === "changes") {
+                return (
+                  <ChangesCard
+                    key={block.id}
+                    files={block.files}
+                    onOpenReview={() => onOpenReview(block.id)}
+                    onOpenDiff={onOpenDiff}
+                  />
                 );
               }
               const card = timeline.handoffs.find((h) => h.id === block.handoffId);
@@ -225,27 +219,29 @@ export function SessionStream({
           </div>
         )}
 
-        {runningCount > 0 && (
-          <button className="changes-bar" onClick={() => onOpenTask()}>
-            <span className="dot green pulse" />
-            <span className="grow">
-              {runningCount} task{runningCount === 1 ? "" : "s"} running
-            </span>
-            <span className="row muted">
-              Show <ChevronRight size={14} />
-            </span>
-          </button>
+        {needsAttention && !(active && waitingCount > 0) && (
+          <div className="banner">
+            <AlertTriangle size={16} />
+            <div className="grow">Needs your input</div>
+            {onDismissAttention && (
+              <button type="button" className="btn small ghost" onClick={onDismissAttention}>
+                <Check size={12} /> Seen
+              </button>
+            )}
+          </div>
         )}
 
-        {changedFiles.length > 0 && (
-          <button className="changes-bar" onClick={onOpenReview}>
-            <span className="grow">
-              {changedFiles.length} file{changedFiles.length === 1 ? "" : "s"} changed
+        {runningCount > 0 && (
+          <button className="changes-bar" onClick={() => onOpenTask()}>
+            <span className="changes-bar-meta">
+              <span className="dot green pulse" />
+              <span>
+                {runningCount} task{runningCount === 1 ? "" : "s"} running
+              </span>
+              <ChevronRight size={13} className="muted" />
             </span>
-            <span className="diff-add">+{added}</span>
-            <span className="diff-del">-{removed}</span>
-            <span className="row muted">
-              Review <ChevronRight size={14} />
+            <span className="changes-bar-btn">
+              <SquareTerminal size={13} /> Show
             </span>
           </button>
         )}
@@ -349,6 +345,65 @@ function ClaimedHandoffRow({
           {card.summary && <div className="muted">{card.summary}</div>}
           {card.response && <MarkdownBlock text={card.response} />}
           <pre className="handoff-prompt">{card.instructions}</pre>
+        </div>
+      </Collapse>
+    </div>
+  );
+}
+
+function ChangesCard({
+  files,
+  onOpenReview,
+  onOpenDiff,
+}: {
+  files: DiffFile[];
+  onOpenReview: () => void;
+  onOpenDiff: (df: DiffFile) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const added = files.reduce((a, f) => a + f.added, 0);
+  const removed = files.reduce((a, f) => a + f.removed, 0);
+  return (
+    <div className="changes-bar changes-bar-group">
+      <div className="changes-bar-head" onClick={() => setOpen((v) => !v)}>
+        <button type="button" className="changes-bar-toggle" aria-expanded={open}>
+          <span>
+            {files.length} file{files.length === 1 ? "" : "s"} changed
+          </span>
+          <span className="changes-bar-diff">
+            <span className="diff-add">+{added}</span>
+            <span className="diff-del">-{removed}</span>
+          </span>
+          <ChevronRight size={13} className={`chev muted ${open ? "open" : ""}`} />
+        </button>
+        <button
+          type="button"
+          className="changes-bar-btn"
+          onClick={(e) => {
+            e.stopPropagation();
+            onOpenReview();
+          }}
+        >
+          <FileDiff size={13} /> Review
+        </button>
+      </div>
+      <Collapse open={open}>
+        <div className="changes-files">
+          {files.map((df) => (
+            <button
+              key={df.path}
+              type="button"
+              className="changes-file-row"
+              title={df.path}
+              onClick={() => onOpenDiff(df)}
+            >
+              <FileLabel path={df.path} />
+              <span className="changes-bar-diff">
+                <span className="diff-add">+{df.added}</span>
+                <span className="diff-del">-{df.removed}</span>
+              </span>
+            </button>
+          ))}
         </div>
       </Collapse>
     </div>

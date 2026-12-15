@@ -6,6 +6,7 @@ export function MachinesView({
   targets,
   hosts,
   localHostId,
+  standalone,
   serverUrl,
   onCreatePairingCode,
   onApprove,
@@ -16,6 +17,7 @@ export function MachinesView({
   targets: TargetInfo[];
   hosts: HostRecord[];
   localHostId?: string;
+  standalone?: boolean;
   serverUrl: string;
   onCreatePairingCode: () => Promise<PairingCodeResponse>;
   onApprove: (id: string) => void;
@@ -64,7 +66,7 @@ export function MachinesView({
             <h1>Machines</h1>
             <p>Where Gemini can run commands and edit files.</p>
           </div>
-          {!code && (
+          {!standalone && !code && (
             <button className="btn primary" onClick={() => void pair()}>
               <Plus size={14} /> Pair a computer
             </button>

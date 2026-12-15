@@ -5,10 +5,12 @@ import { TetherLogo } from "../components/TetherLogo";
 export function LoginScreen({
   devAuthEnabled,
   googleOIDC,
+  localAuth,
   onLoggedIn,
 }: {
   devAuthEnabled: boolean;
   googleOIDC: boolean;
+  localAuth?: boolean;
   onLoggedIn: () => Promise<void>;
 }) {
   const [email, setEmail] = useState("dev@tether.local");
@@ -45,6 +47,12 @@ export function LoginScreen({
           </a>
         )}
 
+        {localAuth && !googleOIDC && (
+          <a href="/auth/login?next=/" className="btn primary large">
+            Sign in with a code
+          </a>
+        )}
+
         {devAuthEnabled && (
           <form onSubmit={submitDev} className="stack lg">
             {googleOIDC && <div className="small faint">Or use a local development account</div>}
@@ -74,7 +82,7 @@ export function LoginScreen({
           </form>
         )}
 
-        {!googleOIDC && !devAuthEnabled && (
+        {!googleOIDC && !devAuthEnabled && !localAuth && (
           <div className="muted" style={{ textAlign: "center" }}>
             Sign-in isn't configured on this server.
           </div>

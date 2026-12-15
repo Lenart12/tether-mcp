@@ -1,4 +1,4 @@
-import type { SessionInfo, TaskInfo, ToolCallLog } from "../api";
+import type { SessionInfo, SessionTimeline, TaskInfo, ToolCallLog } from "../api";
 import type { DiffFile, StreamBlock } from "../types/ui";
 
 export function formatRelTime(iso?: string): string {
@@ -37,19 +37,59 @@ export function safeParseArgs(raw: string): Record<string, unknown> {
   }
 }
 
+// Latest known state per task. Live tasks win; otherwise the last manage_task snapshot, minus any
+// "running" one, since a task missing from the live list isn't running anymore (or the host is gone).
+export function knownTasks(timeline: SessionTimeline | null): TaskInfo[] {
+  if (!timeline) return [];
+  const byId = new Map<string, TaskInfo>();
+  for (const c of timeline.tool_calls) {
+    if (c.tool_name !== "manage_task") continue;
+    const out = safeParseArgs(c.output || "");
+    const id = String(out.id || out.task_id || "");
+    if (id && out.state) byId.set(id, out as unknown as TaskInfo);
+  }
+  for (const [id, t] of byId) if (t.state === "running") byId.delete(id);
+  for (const t of timeline.tasks) byId.set(t.id, t);
+  return [...byId.values()];
+}
+
 export function taskDotClass(task: Pick<TaskInfo, "state" | "exit_code">): string {
   if (task.state === "running") return "dot green pulse";
   return task.exit_code && task.state !== "stopped" ? "dot red" : "dot";
 }
 
-export function countDiffStats(diffText: string): { added: number; removed: number } {
+export function countDiffStats(diffText: string): { added: number; removed: number; truncated: boolean } {
   let added = 0;
   let removed = 0;
-  for (const line of diffText.split("\n")) {
-    if (line.startsWith("+") && !line.startsWith("+++")) added++;
-    else if (line.startsWith("-") && !line.startsWith("---")) removed++;
+  const truncIdx = diffText.indexOf("... [TRUNCATED:");
+  const truncated = truncIdx !== -1;
+
+  const countLines = (lines: string[]) => {
+    for (const line of lines) {
+      if (line.startsWith("+") && !line.startsWith("+++")) added++;
+      else if (line.startsWith("-") && !line.startsWith("---")) removed++;
+    }
+  };
+
+  if (!truncated) {
+    countLines(diffText.split("\n"));
+    return { added, removed, truncated: false };
   }
-  return { added, removed };
+
+  const head = diffText.slice(0, truncIdx).replace(/\n+$/, "");
+  const headLines = head ? head.split("\n") : [];
+  if (headLines.length > 0) headLines.pop();
+  countLines(headLines);
+
+  const bannerEnd = diffText.indexOf("\n", truncIdx);
+  if (bannerEnd !== -1) {
+    const tail = diffText.slice(bannerEnd + 1).replace(/^\n+/, "");
+    const tailLines = tail ? tail.split("\n") : [];
+    if (tailLines.length > 0) tailLines.shift();
+    countLines(tailLines);
+  }
+
+  return { added, removed, truncated: true };
 }
 
 export function baseName(p: string): string {
@@ -121,6 +161,14 @@ function workGroupDurationMs(calls: ToolCallLog[]): number {
 export function buildStreamBlocks(calls: ToolCallLog[]): StreamBlock[] {
   const blocks: StreamBlock[] = [];
   let current: ToolCallLog[] = [];
+  // Calls since the last "done" notify; their file changes get one card.
+  let segment: ToolCallLog[] = [];
+
+  const flushChanges = () => {
+    const files = extractChangedFiles(segment);
+    if (files.length) blocks.push({ kind: "changes", id: `ch-${segment[0].id}`, files });
+    segment = [];
+  };
 
   const flushGroup = () => {
     if (current.length === 0) return;
@@ -134,6 +182,7 @@ export function buildStreamBlocks(calls: ToolCallLog[]): StreamBlock[] {
   };
 
   for (const call of calls) {
+    segment.push(call);
     if (call.tool_name === "notify_user") {
       flushGroup();
       const args = safeParseArgs(call.arguments);
@@ -148,6 +197,7 @@ export function buildStreamBlocks(calls: ToolCallLog[]): StreamBlock[] {
         paths,
         blocked: Boolean(args.blocked_on_user),
       });
+      if (args.level === "done") flushChanges();
     } else if (HIDDEN_TOOLS.has(call.tool_name)) {
       continue;
     } else if (call.tool_name === "create_handoff") {
@@ -171,6 +221,7 @@ export function buildStreamBlocks(calls: ToolCallLog[]): StreamBlock[] {
     }
   }
   flushGroup();
+  flushChanges();
   return blocks;
 }
 
@@ -183,6 +234,17 @@ export function summarizeWorkGroup(calls: ToolCallLog[]): string {
   if (hasCmd) parts.push("ran commands");
   if (hasEdit) parts.push("edited files");
   return parts.join(", ");
+}
+
+// Undoes view_file's "File: … (lines a-b of n)" header and "   N | " prefixes; other output passes through.
+export function parseViewFile(out: string): { content: string; note?: string } {
+  const [header, ...lines] = out.split("\n");
+  const m = header.match(/^File: .* \(lines (\d+)-(\d+) of (\d+)\)/);
+  if (!m) return { content: out };
+  return {
+    content: lines.map((l) => l.replace(/^ *\d+ \| /, "")).join("\n"),
+    note: Number(m[2]) < Number(m[3]) ? `lines ${m[1]}-${m[2]} of ${m[3]}` : undefined,
+  };
 }
 
 export function extractChangedFiles(calls: ToolCallLog[]): DiffFile[] {
