@@ -17,6 +17,8 @@ export function SessionStream({
   streamBlocks,
   changedFiles,
   idleAlert,
+  needsAttention,
+  onDismissAttention,
   onOpenReview,
   onOpenDiff,
   onOpenFile,
@@ -33,6 +35,8 @@ export function SessionStream({
   streamBlocks: StreamBlock[];
   changedFiles: DiffFile[];
   idleAlert?: IdleAlertPayload;
+  needsAttention?: boolean;
+  onDismissAttention?: () => void;
   onOpenReview: () => void;
   onOpenDiff: (df: DiffFile) => void;
   onOpenFile: (path: string) => void;
@@ -64,6 +68,14 @@ export function SessionStream({
   const removed = changedFiles.reduce((a, f) => a + f.removed, 0);
   const tasks = timeline?.tasks || [];
   const runningCount = tasks.filter((t) => t.state === "running").length;
+  let lastAttentionIdx = -1;
+  for (let i = streamBlocks.length - 1; i >= 0; i--) {
+    const b = streamBlocks[i];
+    if (b.kind === "notify" && (b.level === "attention" || b.blocked)) {
+      lastAttentionIdx = i;
+      break;
+    }
+  }
 
   const submitNote = async (e?: React.FormEvent) => {
     e?.preventDefault();
@@ -125,9 +137,18 @@ export function SessionStream({
                 return (
                   <div key={block.id} className="stack">
                     {(block.level === "attention" || block.blocked) && (
-                      <span className="tag amber fit">
-                        <AlertTriangle size={12} /> Needs your input
-                      </span>
+                      <div className="row">
+                        <span
+                          className={`tag fit ${needsAttention && idx === lastAttentionIdx ? "amber" : ""}`}
+                        >
+                          <AlertTriangle size={12} /> Needs your input
+                        </span>
+                        {needsAttention && idx === lastAttentionIdx && onDismissAttention && (
+                          <button type="button" className="btn small ghost" onClick={onDismissAttention}>
+                            <Check size={12} /> Seen
+                          </button>
+                        )}
+                      </div>
                     )}
                     {block.level === "done" && (
                       <span className="tag green fit">
@@ -183,6 +204,11 @@ export function SessionStream({
               </div>
               {waitingTitle && <div className="small muted ellipsis">{waitingTitle}</div>}
             </div>
+            {onDismissAttention && (
+              <button type="button" className="btn small ghost" onClick={onDismissAttention}>
+                <Check size={12} /> Seen
+              </button>
+            )}
             <button
               className="btn small"
               title="Paste this into the Gemini chat to continue"

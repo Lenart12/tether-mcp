@@ -80,6 +80,15 @@ export default function App() {
   const [sseConnected, setSseConnected] = useState(false);
   const [idleAlerts, setIdleAlerts] = useState<Record<string, IdleAlertPayload>>({});
   const [attentionSessions, setAttentionSessions] = useState<Record<string, boolean>>({});
+  const [unreadSessions, setUnreadSessions] = useState<Record<string, boolean>>({});
+  const [dismissedAttention, setDismissedAttention] = useState<Record<string, string>>(() => {
+    try {
+      const raw = localStorage.getItem("tether_dismissed_attention");
+      return raw ? (JSON.parse(raw) as Record<string, string>) : {};
+    } catch {
+      return {};
+    }
+  });
   // "Working" = a tool call in the last 20s or a background task still running.
   const [busyUntil, setBusyUntil] = useState<Record<string, number>>({});
   const [runningTasks, setRunningTasks] = useState<Record<string, Record<string, boolean>>>({});
@@ -104,6 +113,9 @@ export default function App() {
   });
   const toastTimer = useRef<number | null>(null);
   const selectedSessionIdRef = useRef<string | null>(null);
+  const viewModeRef = useRef<ViewMode>(viewMode);
+  const timelineRef = useRef<SessionTimeline | null>(null);
+  const dismissedAttentionRef = useRef<Record<string, string>>(dismissedAttention);
   const timelineReqSeq = useRef(0);
   const selectionReqSeq = useRef(0);
   const hasConnectedSSERef = useRef(false);
@@ -111,6 +123,71 @@ export default function App() {
   useEffect(() => {
     selectedSessionIdRef.current = selectedSessionId;
   }, [selectedSessionId]);
+
+  useEffect(() => {
+    viewModeRef.current = viewMode;
+  }, [viewMode]);
+
+  useEffect(() => {
+    timelineRef.current = timeline;
+  }, [timeline]);
+
+  useEffect(() => {
+    dismissedAttentionRef.current = dismissedAttention;
+    try {
+      localStorage.setItem("tether_dismissed_attention", JSON.stringify(dismissedAttention));
+    } catch {
+      // ignore
+    }
+  }, [dismissedAttention]);
+
+  useEffect(() => {
+    if (viewMode === "session" && selectedSessionId) {
+      setUnreadSessions((prev) => {
+        if (!prev[selectedSessionId]) return prev;
+        const next = { ...prev };
+        delete next[selectedSessionId];
+        return next;
+      });
+    }
+  }, [viewMode, selectedSessionId]);
+
+  const markUnread = useCallback((sessionId: string) => {
+    if (viewModeRef.current === "session" && selectedSessionIdRef.current === sessionId) return;
+    setUnreadSessions((prev) => (prev[sessionId] ? prev : { ...prev, [sessionId]: true }));
+  }, []);
+
+  const dismissAttention = useCallback((sessionId: string) => {
+    const tl = timelineRef.current;
+    let ackId = "ack";
+    if (tl && tl.session.id === sessionId) {
+      for (let i = tl.tool_calls.length - 1; i >= 0; i--) {
+        if (tl.tool_calls[i].tool_name === "notify_user") {
+          ackId = tl.tool_calls[i].id;
+          break;
+        }
+      }
+    }
+    setDismissedAttention((prev) => ({ ...prev, [sessionId]: ackId }));
+    setAttentionSessions((prev) => {
+      if (!prev[sessionId]) return prev;
+      const next = { ...prev };
+      delete next[sessionId];
+      return next;
+    });
+    setIdleAlerts((prev) => {
+      if (!prev[sessionId]) return prev;
+      const next = { ...prev };
+      delete next[sessionId];
+      return next;
+    });
+    setUnreadSessions((prev) => {
+      if (!prev[sessionId]) return prev;
+      const next = { ...prev };
+      delete next[sessionId];
+      return next;
+    });
+  }, []);
 
   useEffect(() => {
     const t = window.setInterval(() => setNow(Date.now()), 5000);
@@ -280,7 +357,11 @@ export default function App() {
           let needsAttention = false;
           if (lastCall.tool_name === "notify_user") {
             const args = safeParseArgs(lastCall.arguments);
-            needsAttention = String(args.level || "") === "attention" || Boolean(args.blocked_on_user);
+            const dismissed = dismissedAttentionRef.current[tl.session.id];
+            needsAttention =
+              (String(args.level || "") === "attention" || Boolean(args.blocked_on_user)) &&
+              dismissed !== lastCall.id &&
+              dismissed !== "ack";
           }
           setAttentionSessions((prev) => {
             if (needsAttention) {
@@ -329,6 +410,7 @@ export default function App() {
 
         case "tool_call": {
           const call = ev.payload as ToolCallLog;
+          markUnread(call.session_id);
           if (call.tool_name === "notify_user") {
             setBusyUntil((prev) => {
               if (!prev[call.session_id]) return prev;
@@ -423,6 +505,7 @@ export default function App() {
 
         case "task_updated": {
           const task = ev.payload as TaskInfo;
+          if (task.state !== "running") markUnread(task.session_id);
           setRunningTasks((prev) => {
             const m = { ...prev[task.session_id] };
             if (task.state === "running") m[task.id] = true;
@@ -440,6 +523,7 @@ export default function App() {
 
         case "session_event": {
           const se = ev.payload as SessionEvent;
+          markUnread(se.session_id);
           setTimeline((prev) => {
             if (!prev || prev.session.id !== se.session_id) return prev;
             if (prev.pending_events.some((p) => p.id === se.id)) return prev;
@@ -463,7 +547,14 @@ export default function App() {
 
         case "user_notification": {
           const n = ev.payload as UserNotification;
+          markUnread(n.session_id);
           if (n.level === "attention" || n.blocked_on_user) {
+            setDismissedAttention((prev) => {
+              if (!prev[n.session_id]) return prev;
+              const next = { ...prev };
+              delete next[n.session_id];
+              return next;
+            });
             setAttentionSessions((prev) => ({ ...prev, [n.session_id]: true }));
             if (!desktopMode) {
               triggerBrowserNotification("Gemini needs your input", n.message.slice(0, 140));
@@ -484,6 +575,7 @@ export default function App() {
 
         case "handoff": {
           const card = ev.payload as HandoffCard;
+          markUnread(card.session_id);
           setHandoffs((prev) => [card, ...prev.filter((h) => h.id !== card.id)]);
           setTimeline((prev) =>
             prev && prev.session.id === card.session_id
@@ -506,7 +598,7 @@ export default function App() {
         }
       }
     },
-    [desktopMode, loadAll, loadTimeline],
+    [desktopMode, loadAll, loadTimeline, markUnread],
   );
 
   useEffect(() => {
@@ -945,17 +1037,15 @@ export default function App() {
           streamBlocks={streamBlocks}
           changedFiles={changedFiles}
           idleAlert={idleAlerts[currentSession.id]}
+          needsAttention={Boolean(attentionSessions[currentSession.id])}
+          onDismissAttention={() => dismissAttention(currentSession.id)}
           onOpenReview={openReviewTab}
           onOpenDiff={openDiffTab}
           onOpenFile={(p) => void openFileTab(currentSession.id, p)}
           onSendNote={async (note) => {
             try {
               await api.addNote(currentSession.id, note);
-              setAttentionSessions((prev) => {
-                const cp = { ...prev };
-                delete cp[currentSession.id];
-                return cp;
-              });
+              dismissAttention(currentSession.id);
               showToast("Sent — Gemini gets it with its next step");
             } catch (err) {
               showToast(`Couldn't send: ${(err as Error).message}`);
@@ -1082,11 +1172,13 @@ export default function App() {
             return [s.id, reasons.join(" · ")];
           }),
         )}
+        unread={unreadSessions}
         connected={sseConnected}
         onSelectSession={(id) => {
           setSelectedSessionId(id);
           setViewMode("session");
         }}
+        onDismissAttention={dismissAttention}
       />
       <div className="main-area">
         <Topbar

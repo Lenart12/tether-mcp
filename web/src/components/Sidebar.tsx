@@ -42,9 +42,11 @@ export function Sidebar({
   hostNames,
   selectedSessionId,
   attention,
+  unread,
   working,
   connected,
   onSelectSession,
+  onDismissAttention,
   onRename,
   onCopy,
   onEnd,
@@ -62,9 +64,11 @@ export function Sidebar({
   hostNames: Record<string, string>;
   selectedSessionId: string | null;
   attention: Record<string, string>;
+  unread: Record<string, boolean>;
   working: Record<string, boolean>;
   connected: boolean;
   onSelectSession: (id: string) => void;
+  onDismissAttention: (id: string) => void;
   onRename: (id: string, title: string) => void;
   onCopy: (text: string, label?: string) => void;
   onEnd: (id: string) => void;
@@ -188,15 +192,18 @@ export function Sidebar({
           onMouseEnter={(e) => showHover(s, e.currentTarget)}
           onMouseLeave={hideHover}
         >
-          {attention[s.id] && <span className="dot amber" title={`Needs you · ${attention[s.id]}`} />}
           <span className="grow ellipsis">{sessionDisplayName(s)}</span>
-          {working[s.id] ? (
+          {attention[s.id] ? (
+            <span className="session-time session-status-dot amber" title={`Needs you · ${attention[s.id]}`} />
+          ) : working[s.id] ? (
             <span className="session-time cube-spinner" title="Gemini is working">
               <i />
               <i />
               <i />
               <i />
             </span>
+          ) : unread[s.id] ? (
+            <span className="session-time session-status-dot" title="Unread updates" />
           ) : (
             <span className="session-time">{formatRelTime(s.last_active_at)}</span>
           )}
@@ -378,6 +385,17 @@ export function Sidebar({
 
       {menu && (
         <div className="menu fixed" style={{ left: menu.x, top: menu.y }}>
+          {(attention[menu.s.id] || unread[menu.s.id]) && (
+            <button
+              onClick={() => {
+                const id = menu.s.id;
+                setMenu(null);
+                onDismissAttention(id);
+              }}
+            >
+              Mark as seen
+            </button>
+          )}
           <button
             onClick={() => {
               setRenaming(menu.s.id);
@@ -414,13 +432,18 @@ export function Sidebar({
           <div className="hover-card-title">{sessionDisplayName(hover.s)}</div>
           {attention[hover.s.id] ? (
             <div className="row small">
-              <span className="dot amber" />
+              <span className="session-status-dot amber" style={{ margin: 0 }} />
               <span>Needs you · {attention[hover.s.id]}</span>
             </div>
           ) : working[hover.s.id] ? (
             <div className="row small">
               <span className="dot green pulse" />
               <span>Gemini is working</span>
+            </div>
+          ) : unread[hover.s.id] ? (
+            <div className="row small">
+              <span className="session-status-dot" style={{ margin: 0 }} />
+              <span>Unread updates</span>
             </div>
           ) : null}
           <div className="row small muted">

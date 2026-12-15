@@ -130,10 +130,13 @@ button.tool-target:hover {
 }
 
 .term {
-  border: 1px solid var(--border);
-  border-radius: 10px;
+  border: 1px solid var(--card-edge);
+  border-top-color: var(--card-edge-top);
+  border-bottom-color: var(--card-edge-bottom);
+  border-radius: 12px;
   overflow: hidden;
   background: var(--term-bg);
+  box-shadow: var(--surface-card-shadow);
   color: var(--term-fg);
 }
 
@@ -144,6 +147,7 @@ button.tool-target:hover {
   padding: 6px 8px 6px 12px;
   min-height: 34px;
   background: var(--term-hdr);
+  box-shadow: inset 0 1px 0 var(--card-top-highlight);
   font-family: var(--font-mono);
   font-size: 12px;
 }
@@ -225,9 +229,12 @@ button.code-pill:hover {
   flex-direction: column;
   gap: 10px;
   padding: 14px 16px;
-  border: 1px solid var(--border);
-  border-radius: 12px;
+  border: 1px solid var(--card-edge);
+  border-top-color: var(--card-edge-top);
+  border-bottom-color: var(--card-edge-bottom);
+  border-radius: 14px;
   background: var(--bg-surface);
+  box-shadow: var(--surface-card-shadow);
 }
 
 .handoff-prompt {
@@ -262,9 +269,12 @@ button.code-pill:hover {
   align-items: center;
   gap: 8px;
   padding: 8px 8px 8px 14px;
-  border: 1px solid var(--border);
-  border-radius: 10px;
+  border: 1px solid var(--card-edge);
+  border-top-color: var(--card-edge-top);
+  border-bottom-color: var(--card-edge-bottom);
+  border-radius: 12px;
   background: var(--bg-surface);
+  box-shadow: var(--surface-card-shadow);
   text-align: left;
 }
 
@@ -276,21 +286,27 @@ button.code-pill:hover {
   width: 100%;
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding: 6px;
-  border: 1px solid var(--border);
-  border-radius: 16px;
+  gap: 4px;
+  padding: 4px;
+  border: 1px solid var(--shell-edge);
+  border-top-color: var(--shell-edge-top);
+  border-bottom-color: var(--shell-edge-bottom);
+  border-radius: 20px;
   background: var(--bg-surface);
+  box-shadow: var(--shell-shadow);
 }
 
 .composer-box {
   display: flex;
   flex-direction: column;
   gap: 4px;
-  padding: 6px 6px 6px 12px;
-  border: 1px solid var(--border);
-  border-radius: 12px;
+  padding: 8px 8px 8px 14px;
+  border: 1px solid var(--card-edge);
+  border-top-color: var(--card-edge-top);
+  border-bottom-color: var(--card-edge-bottom);
+  border-radius: 16px;
   background: var(--bg-elevated);
+  box-shadow: var(--card-shadow);
 }
 
 .composer-box.row {
@@ -323,7 +339,7 @@ button.chip.active {
 }
 
 .composer-chips {
-  padding: 0 2px;
+  padding: 2px 6px 0;
 }
 
 .composer.big textarea {
