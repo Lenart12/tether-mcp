@@ -12,7 +12,6 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -22,6 +21,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/Lenart12/tether-mcp/internal/protocol"
+	"github.com/Lenart12/tether-mcp/internal/version"
 )
 
 // DesktopNotifier sends an OS desktop notification (overrideable in tests/Wails runtime).
@@ -38,6 +38,9 @@ type Config struct {
 	HomeDir          string
 	WorkspaceRoots   []string
 	DefaultWorkspace string
+	SecurityMode     SecurityMode
+	AllowShell       *bool // nil defaults to true
+	DirectoryRules   []DirectoryRule
 	Interactive      bool // Keep Run alive waiting for UI reconfiguration when unconfigured/revoked/rejected
 	OnStatusChange   func(status, message string)
 	OnDesktopNotify  DesktopNotifier
@@ -105,8 +108,7 @@ type Client struct {
 func NewClient(cfg Config) (*Client, error) {
 	idPath := cfg.IdentityPath
 	if strings.TrimSpace(idPath) == "" {
-		home, _ := os.UserHomeDir()
-		idPath = filepath.Join(home, ".config", "tether-host", "identity.json")
+		idPath = DefaultIdentityPath()
 	}
 	cfg.IdentityPath = idPath
 	id, err := LoadOrCreateIdentity(idPath)
@@ -144,11 +146,34 @@ func NewClient(cfg Config) (*Client, error) {
 		c.notifier = sendOSNotification
 	}
 
+	secMode, err := NormalizeSecurityMode(string(cfg.SecurityMode))
+	if err != nil {
+		return nil, err
+	}
+	cfg.SecurityMode = secMode
+	allowShell := true
+	if cfg.AllowShell != nil {
+		allowShell = *cfg.AllowShell
+	}
+	rules, err := NormalizeDirectoryRules(cfg.DirectoryRules, cfg.HomeDir)
+	if err != nil {
+		return nil, err
+	}
+	cfg.DirectoryRules = rules
+
 	c.exec = NewExecutor(func(ev protocol.HostTaskEvent) {
 		_ = c.sendEnvelope(context.Background(), protocol.TunnelTaskEvent, "", ev)
 		c.notifyActivity()
 	})
 	c.exec.SetHomeDir(cfg.HomeDir)
+	c.exec.SetPolicy(HostPolicy{
+		SecurityMode:     secMode,
+		AllowShell:       allowShell,
+		HomeDir:          cfg.HomeDir,
+		WorkspaceRoots:   cfg.WorkspaceRoots,
+		DefaultWorkspace: cfg.DefaultWorkspace,
+		DirectoryRules:   rules,
+	})
 	c.syncer = NewConfigSyncer(cfg.HomeDir, func(payload protocol.ConfigSyncPayload) {
 		_ = c.sendEnvelope(context.Background(), protocol.TunnelConfigSync, "", payload)
 	})
@@ -175,6 +200,7 @@ func (c *Client) ConfigSnapshot() Config {
 	defer c.mu.Unlock()
 	cp := c.cfg
 	cp.WorkspaceRoots = append([]string(nil), c.cfg.WorkspaceRoots...)
+	cp.DirectoryRules = append([]DirectoryRule(nil), c.cfg.DirectoryRules...)
 	return cp
 }
 
@@ -211,6 +237,22 @@ func (c *Client) HasUIToken() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.uiToken != ""
+}
+
+// ClearUIToken clears the in-memory host UI JWT and notifies listeners.
+func (c *Client) ClearUIToken() {
+	c.setUIToken("", time.Time{})
+}
+
+// ResetTaskEventCallback restores the default tunnel task event callback on the executor.
+func (c *Client) ResetTaskEventCallback() {
+	if c.exec == nil {
+		return
+	}
+	c.exec.SetTaskEventCallback(func(ev protocol.HostTaskEvent) {
+		_ = c.sendEnvelope(context.Background(), protocol.TunnelTaskEvent, "", ev)
+		c.notifyActivity()
+	})
 }
 
 func (c *Client) setUIToken(tok string, exp time.Time) {
@@ -337,10 +379,6 @@ func (c *Client) UpdateConfig(brokerURL, hostName, defaultWorkspace string, work
 	c.cfg.AllowInsecureWS = allowInsecure
 	if strings.TrimSpace(pairingCode) != "" {
 		c.cfg.PairingCode = strings.TrimSpace(pairingCode)
-	}
-	if prevBroker != c.cfg.BrokerURL {
-		c.uiToken = ""
-		c.uiTokenExp = time.Time{}
 	}
 	cancel := c.connCancel
 	c.mu.Unlock()
@@ -728,6 +766,7 @@ func (c *Client) connectOnce(ctx context.Context) (bool, error) {
 		Signature:        sigB64,
 		OS:               runtime.GOOS,
 		Arch:             runtime.GOARCH,
+		Version:          version.Version,
 		DefaultWorkspace: cfgSnap.DefaultWorkspace,
 		Workspaces:       workspaces,
 	}
@@ -865,18 +904,15 @@ loopRead:
 					c.notifyActivity()
 				}()
 
-				out, tErr := c.exec.HandleToolRequest(connCtx, tr)
+				resp, tErr := c.exec.HandleToolRequestResponse(connCtx, tr)
 				if connCtx.Err() != nil {
 					return
 				}
 				if tErr == nil && (tr.Tool == "create_workspace" || tr.Tool == "remove_workspace") {
 					c.pushWorkspaces(connCtx)
 				}
-				var resp protocol.ToolResponse
 				if tErr != nil {
-					resp.Error = tErr.Error()
-				} else {
-					resp.Output = out
+					resp = protocol.ToolResponse{Error: tErr.Error()}
 				}
 				_ = tc.sendEnvelope(connCtx, protocol.TunnelToolResponse, reqID, resp)
 			}(msg.RequestID, req)
@@ -941,11 +977,11 @@ func sendOSNotification(n protocol.DesktopNotifyPayload) {
 	switch runtime.GOOS {
 	case "linux":
 		if path, err := exec.LookPath("notify-send"); err == nil {
-			urgency := "normal"
+			timeoutMs := "8000"
 			if strings.EqualFold(n.Level, "attention") || strings.EqualFold(n.Level, "warning") {
-				urgency = "critical"
+				timeoutMs = "12000"
 			}
-			startAndReap(exec.Command(path, "-u", urgency, "-a", "Tether", "-i", "tether-host", "-h", "string:desktop-entry:tether-host", "--", title, body))
+			startAndReap(exec.Command(path, "-u", "normal", "-t", timeoutMs, "-a", "Tether", "-i", "tether-host", "-h", "string:desktop-entry:tether-host", "--", title, body))
 		}
 	case "darwin":
 		if path, err := exec.LookPath("osascript"); err == nil {

@@ -2,7 +2,9 @@ package mcp
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -80,17 +82,22 @@ type toolDef struct {
 	Annotations toolAnnotations `json:"annotations"`
 }
 
-type textContent struct {
-	Type string `json:"type"`
-	Text string `json:"text"`
+type toolContent struct {
+	Type     string `json:"type"`
+	Text     string `json:"text,omitempty"`
+	Data     string `json:"data,omitempty"`
+	MimeType string `json:"mimeType,omitempty"`
 }
 
 type callToolResult struct {
-	Content []textContent `json:"content"`
+	Content []toolContent `json:"content"`
 	IsError bool          `json:"isError,omitempty"`
 }
 
-const maxMCPBodyBytes = 4 << 20
+const (
+	maxMCPBodyBytes = 4 << 20
+	maxMCPBatchSize = 8
+)
 
 var (
 	nullID               = json.RawMessage("null")
@@ -123,7 +130,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if hdrVer := strings.TrimSpace(r.Header.Get("MCP-Protocol-Version")); hdrVer != "" && !isSupportedProtocolVersion(hdrVer) {
+	hdrVer := strings.TrimSpace(r.Header.Get("MCP-Protocol-Version"))
+	if hdrVer != "" && !isSupportedProtocolVersion(hdrVer) {
 		slog.Warn("mcp unsupported protocol version header", "version", hdrVer)
 		writeRPC(w, http.StatusBadRequest, rpcResponse{
 			JSONRPC: "2.0",
@@ -161,8 +169,16 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Support JSON-RPC batch requests as well as single requests.
+	// Support JSON-RPC batch requests on pre-2025-06-18 protocol versions.
 	if trimmed[0] == '[' {
+		if hdrVer != "" && hdrVer >= "2025-06-18" {
+			writeRPC(w, http.StatusBadRequest, rpcResponse{
+				JSONRPC: "2.0",
+				ID:      nullID,
+				Error:   &rpcError{Code: -32600, Message: "JSON-RPC batching is not supported in MCP protocol version " + hdrVer},
+			})
+			return
+		}
 		var rawItems []json.RawMessage
 		if err := json.Unmarshal(trimmed, &rawItems); err != nil {
 			writeRPC(w, http.StatusBadRequest, rpcResponse{
@@ -177,6 +193,14 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				JSONRPC: "2.0",
 				ID:      nullID,
 				Error:   &rpcError{Code: -32600, Message: "empty JSON-RPC batch"},
+			})
+			return
+		}
+		if len(rawItems) > maxMCPBatchSize {
+			writeRPC(w, http.StatusBadRequest, rpcResponse{
+				JSONRPC: "2.0",
+				ID:      nullID,
+				Error:   &rpcError{Code: -32600, Message: fmt.Sprintf("JSON-RPC batch exceeds maximum size of %d", maxMCPBatchSize)},
 			})
 			return
 		}
@@ -443,7 +467,7 @@ func (h *Handler) handleToolCall(ctx context.Context, rawParams json.RawMessage)
 	// Append as a separate text content item so Content[0].Text stays cleanly parseable JSON when applicable.
 	if verifiedSession && !res.IsError && p.Name != "check_events" && p.Name != "init_workspace" && p.Name != "bootstrap_guide" && len(res.Content) > 0 {
 		if drained := h.broker.DrainPiggybackEvents(ctx, user.ID, sessionID); len(drained) > 0 {
-			res.Content = append(res.Content, textContent{
+			res.Content = append(res.Content, toolContent{
 				Type: "text",
 				Text: strings.TrimLeft(broker.FormatPiggybackEvents(drained), "\n"),
 			})
@@ -475,7 +499,20 @@ func (h *Handler) handleToolCall(ctx context.Context, rawParams json.RawMessage)
 }
 
 func toolText(s string) *callToolResult {
-	return &callToolResult{Content: []textContent{{Type: "text", Text: s}}}
+	return &callToolResult{Content: []toolContent{{Type: "text", Text: s}}}
+}
+
+func toolImage(caption string, img *protocol.Image) *callToolResult {
+	return &callToolResult{
+		Content: []toolContent{
+			{Type: "text", Text: caption},
+			{
+				Type:     "image",
+				Data:     base64.StdEncoding.EncodeToString(img.Data),
+				MimeType: img.MimeType,
+			},
+		},
+	}
 }
 
 func toolJSON(v any) *callToolResult {
@@ -485,7 +522,7 @@ func toolJSON(v any) *callToolResult {
 
 func toolError(msg string) *callToolResult {
 	return &callToolResult{
-		Content: []textContent{{Type: "text", Text: msg}},
+		Content: []toolContent{{Type: "text", Text: msg}},
 		IsError: true,
 	}
 }

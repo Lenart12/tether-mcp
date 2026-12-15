@@ -322,3 +322,60 @@ func TestToWSURLTLSGuardrails(t *testing.T) {
 		t.Fatalf("expected allowInsecure=true to allow ws, got u=%q err=%v", u, err)
 	}
 }
+
+func TestDesktopRuntimeStandaloneBackend(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	cm, err := NewConfigManager(cfgPath, PersistedConfig{}, nil, PersistedConfig{}, nil)
+	if err != nil {
+		t.Fatalf("new config manager: %v", err)
+	}
+	standaloneTrue := true
+	listen := "127.0.0.1:9999"
+	pub := "https://tether.example.test"
+	if _, _, err := cm.ApplyPatch(ConfigPatch{
+		Standalone:          &standaloneTrue,
+		StandaloneListen:    &listen,
+		StandalonePublicURL: &pub,
+	}); err != nil {
+		t.Fatalf("apply standalone patch: %v", err)
+	}
+	reloaded, err := NewConfigManager(cfgPath, PersistedConfig{}, nil, PersistedConfig{}, nil)
+	if err != nil {
+		t.Fatalf("reload config manager: %v", err)
+	}
+	eff := reloaded.Effective()
+	if !eff.Standalone || eff.StandaloneListen != listen || eff.StandalonePublicURL != pub {
+		t.Fatalf("unexpected reloaded standalone config: %+v", eff)
+	}
+
+	var gotAuth string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer ts.Close()
+
+	rt := NewDesktopRuntime(nil, cm)
+	defer rt.Close()
+
+	rt.SetStandaloneBackend(ts.URL, pub, "standalone-jwt")
+	snap := rt.Snapshot()
+	if snap.Status != "connected" || !snap.HasUIToken || !snap.Standalone || snap.BrokerWebURL != pub {
+		t.Fatalf("unexpected standalone snapshot: %+v", snap)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/api/me", nil)
+	rec := httptest.NewRecorder()
+	rt.BrokerProxyHandler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || gotAuth != "Bearer standalone-jwt" {
+		t.Fatalf("unexpected proxy result: code=%d auth=%q", rec.Code, gotAuth)
+	}
+
+	rt.ClearStandaloneBackend()
+	rt.SetStatus("unconfigured", "disconnected")
+	snap = rt.Snapshot()
+	if snap.Standalone || snap.HasUIToken || snap.Status != "unconfigured" {
+		t.Fatalf("unexpected cleared snapshot: %+v", snap)
+	}
+}

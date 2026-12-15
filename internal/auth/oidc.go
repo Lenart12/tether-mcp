@@ -72,6 +72,9 @@ func (s *Server) handleGoogleCallback(w http.ResponseWriter, r *http.Request) {
 		redirectOAuthError(w, r, authReq.RedirectURI, authReq.ClientState, "server_error", "failed to persist user")
 		return
 	}
+	if s.cfg.OnUserLogin != nil {
+		s.cfg.OnUserLogin(user)
+	}
 
 	// Browser UI login flow: verify browser-bound login state cookie (Login CSRF protection),
 	// set HttpOnly UI-scoped session cookie, and return to UI.
@@ -185,13 +188,22 @@ func isSafeRelativeRedirect(dest string) bool {
 }
 
 func (s *Server) handleUILogin(w http.ResponseWriter, r *http.Request) {
-	if !s.GoogleOIDCConfigured() {
-		http.Error(w, "Google OIDC credentials are not configured on this broker", http.StatusServiceUnavailable)
-		return
-	}
 	next := r.URL.Query().Get("next")
 	if !isSafeRelativeRedirect(next) {
 		next = "/"
+	}
+	if s.LocalAuthEnabled() {
+		if _, ok := s.sessionUserFromRequest(r); ok {
+			http.Redirect(w, r, next, http.StatusFound)
+			return
+		}
+		s.mintLocalApprovalCode()
+		s.renderLocalAuthForm(w, http.StatusOK, "", next, "")
+		return
+	}
+	if !s.GoogleOIDCConfigured() {
+		http.Error(w, "Google OIDC credentials are not configured on this broker", http.StatusServiceUnavailable)
+		return
 	}
 
 	internalState := randomHex(24)

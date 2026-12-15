@@ -48,8 +48,8 @@ func (m *mockSandbox) Snapshot(_ context.Context, _, ws string) (*protocol.Works
 	}, nil
 }
 
-func (m *mockSandbox) ViewFile(_ context.Context, _, _ string, p protocol.ViewFileParams) (string, error) {
-	return "File: " + p.Path + "\n   1 | " + m.files[p.Path], nil
+func (m *mockSandbox) ViewFile(_ context.Context, _, _ string, p protocol.ViewFileParams) (string, *protocol.Image, error) {
+	return "File: " + p.Path + "\n   1 | " + m.files[p.Path], nil, nil
 }
 
 func (m *mockSandbox) CreateFile(_ context.Context, _, _ string, p protocol.CreateFileParams) (string, error) {
@@ -114,7 +114,7 @@ func TestBrokerDiscoveryHardGateAndIsolation(t *testing.T) {
 	}
 
 	// 3. Hard gate rejects missing session_id
-	if _, err := b.ViewFile(ctx, u1.ID, protocol.ViewFileParams{Path: "a.txt"}); err == nil {
+	if _, _, err := b.ViewFile(ctx, u1.ID, protocol.ViewFileParams{Path: "a.txt"}); err == nil {
 		t.Fatalf("expected hard gate error for missing session_id")
 	}
 
@@ -132,19 +132,19 @@ func TestBrokerDiscoveryHardGateAndIsolation(t *testing.T) {
 	if _, err := b.CreateFile(ctx, u1.ID, protocol.CreateFileParams{SessionID: sessID, Path: "hi.txt", Content: "hello"}); err != nil {
 		t.Fatalf("create_file: %v", err)
 	}
-	viewOut, err := b.ViewFile(ctx, u1.ID, protocol.ViewFileParams{SessionID: sessID, Path: "hi.txt"})
+	viewOut, _, err := b.ViewFile(ctx, u1.ID, protocol.ViewFileParams{SessionID: sessID, Path: "hi.txt"})
 	if err != nil || !strings.Contains(viewOut, "hello") {
 		t.Fatalf("view_file: %v out=%s", err, viewOut)
 	}
 
 	// 6. Per-user isolation: u2 cannot use u1's session_id
-	if _, err := b.ViewFile(ctx, u2.ID, protocol.ViewFileParams{SessionID: sessID, Path: "hi.txt"}); err == nil {
+	if _, _, err := b.ViewFile(ctx, u2.ID, protocol.ViewFileParams{SessionID: sessID, Path: "hi.txt"}); err == nil {
 		t.Fatalf("expected error when u2 uses u1 session_id")
 	}
 
 	// 7. Reaped session is blocked by hard gate
 	_ = st.UpdateSessionState(ctx, sessID, "reaped")
-	if _, err := b.ViewFile(ctx, u1.ID, protocol.ViewFileParams{SessionID: sessID, Path: "hi.txt"}); err == nil {
+	if _, _, err := b.ViewFile(ctx, u1.ID, protocol.ViewFileParams{SessionID: sessID, Path: "hi.txt"}); err == nil {
 		t.Fatalf("expected error for reaped session")
 	}
 }
@@ -499,5 +499,83 @@ func TestSandboxSleepWakeAndExpiry(t *testing.T) {
 	_ = st.UpdateSessionState(ctx, sid, "reaped")
 	if _, err := b.RunCommand(ctx, u1.ID, protocol.RunCommandParams{SessionID: sid, Command: "ls"}); err == nil || !strings.Contains(err.Error(), "expired") {
 		t.Fatalf("expected expiry error, got %v", err)
+	}
+}
+
+func TestHostVersionComparisonAndGate(t *testing.T) {
+	tests := []struct {
+		hostVer string
+		minVer  string
+		want    bool
+	}{
+		{"", "v0.2.0", false},
+		{"dev", "v0.2.0", true},
+		{"v0.2.0", "v0.2.0", true},
+		{"0.2.0", "v0.2.0", true},
+		{"v0.2.1", "v0.2.0", true},
+		{"v1.0.0", "v0.9.9", true},
+		{"v0.1.9", "v0.2.0", false},
+		{"v0.2.0-rc1", "v0.2.0", false},
+		{"v0.2.0-rc2", "v0.2.0-rc1", true},
+		{"v0.2.0-3-gabcdef", "v0.2.0", true},
+		{"v0.2.0-dirty", "v0.2.0", true},
+		{"v0.1.9-dirty", "v0.2.0", false},
+		{"not-a-version", "v0.2.0", false},
+	}
+	for _, tc := range tests {
+		if got := hostVersionAtLeast(tc.hostVer, tc.minVer); got != tc.want {
+			t.Errorf("hostVersionAtLeast(%q, %q) = %v, want %v", tc.hostVer, tc.minVer, got, tc.want)
+		}
+	}
+
+	b := &Broker{}
+	b.hosts = NewHostHub(b)
+	b.hosts.conns["h-old"] = &hostConn{hostID: "h-old", version: "v0.1.0"}
+	b.hosts.conns["h-new"] = &hostConn{hostID: "h-new", version: "v0.3.0"}
+	b.hosts.conns["h-dev"] = &hostConn{hostID: "h-dev", version: "dev"}
+	b.hosts.conns["h-empty"] = &hostConn{hostID: "h-empty", version: ""}
+
+	if err := b.requireHostMinVersion("h-new", "v0.2.0", "search_files"); err != nil {
+		t.Fatalf("expected h-new allowed, got %v", err)
+	}
+	if err := b.requireHostMinVersion("h-dev", "v0.2.0", "search_files"); err != nil {
+		t.Fatalf("expected h-dev allowed, got %v", err)
+	}
+	if err := b.requireHostMinVersion("h-old", "v0.2.0", "search_files"); err == nil || !strings.Contains(err.Error(), "v0.1.0") || !strings.Contains(err.Error(), "update tether-host") {
+		t.Fatalf("expected actionable version error for h-old, got %v", err)
+	}
+	if err := b.requireHostMinVersion("h-empty", "v0.2.0", "search_files"); err == nil || !strings.Contains(err.Error(), "did not report a version") {
+		t.Fatalf("expected missing-version error for h-empty, got %v", err)
+	}
+	if err := b.requireHostMinVersion("h-unknown", "v0.2.0", "search_files"); err == nil || !strings.Contains(err.Error(), "did not report a version") {
+		t.Fatalf("expected missing-version error for offline host, got %v", err)
+	}
+
+	// Verify host tool version gates reject v0.1.0 for 0.2.0 features.
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "vergate.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	u1, _ := st.UpsertUserByGoogleSub(ctx, store.User{ID: "u1", GoogleSub: "s1", Email: "u1@test"})
+	_ = st.UpsertHost(ctx, store.Host{ID: "h-old", UserID: u1.ID, Name: "old-host", PublicKey: "pk", Status: "approved", OS: "linux", DefaultWorkspace: "/tmp"})
+	now := time.Now().UTC()
+	_ = st.CreateSession(ctx, protocol.SessionInfo{
+		ID: "sess-host-old", UserID: u1.ID, Target: "h-old", TargetKind: protocol.TargetHost,
+		Workspace: "/tmp", State: "active", CreatedAt: now, LastActiveAt: now,
+	})
+
+	b2 := New(st, nil, Config{})
+	b2.hosts.conns["h-old"] = &hostConn{hostID: "h-old", userID: u1.ID, version: "v0.1.0", closed: make(chan struct{})}
+
+	if _, _, err := b2.ViewFile(ctx, u1.ID, protocol.ViewFileParams{SessionID: "sess-host-old", Path: "a.txt", StartLine: -10}); err == nil || !strings.Contains(err.Error(), "view_file start_line<0") {
+		t.Fatalf("expected view_file start_line<0 version gate error, got %v", err)
+	}
+	if _, err := b2.EditFile(ctx, u1.ID, protocol.EditFileParams{SessionID: "sess-host-old", Path: "a.txt", Edits: []protocol.EditHunk{{OldText: "a", NewText: "b"}}}); err == nil || !strings.Contains(err.Error(), "edit_file edits") {
+		t.Fatalf("expected edit_file edits version gate error, got %v", err)
+	}
+	if _, err := b2.ManageTask(ctx, u1.ID, protocol.ManageTaskParams{SessionID: "sess-host-old", Action: "poll", TaskID: "t1", WaitMs: 1000}); err == nil || !strings.Contains(err.Error(), "manage_task wait_ms") {
+		t.Fatalf("expected manage_task wait_ms version gate error, got %v", err)
 	}
 }

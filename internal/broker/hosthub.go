@@ -25,7 +25,13 @@ import (
 	"github.com/Lenart12/tether-mcp/internal/protocol"
 	"github.com/Lenart12/tether-mcp/internal/sandbox"
 	"github.com/Lenart12/tether-mcp/internal/store"
+	"github.com/Lenart12/tether-mcp/internal/version"
 )
+
+// LocalHostExecutor executes tool requests in-process without a WebSocket tunnel.
+type LocalHostExecutor interface {
+	HandleToolRequestResponse(ctx context.Context, req protocol.ToolRequest) (protocol.ToolResponse, error)
+}
 
 var allowedConfigBundles = map[string]bool{
 	"agents-skills":  true,
@@ -38,7 +44,10 @@ type hostConn struct {
 	hostID     string
 	userID     string
 	name       string
+	version    string
 	ws         *websocket.Conn
+	localExec  LocalHostExecutor
+	localNotif func(protocol.DesktopNotifyPayload)
 	writeMu    sync.Mutex
 	rpcMu      sync.Mutex
 	pendingRPC map[string]chan protocol.ToolResponse
@@ -134,10 +143,14 @@ func (h *HostHub) CloseAll() {
 	h.mu.Lock()
 	var sockets []*websocket.Conn
 	for _, hc := range h.pending {
-		sockets = append(sockets, hc.ws)
+		if hc.ws != nil {
+			sockets = append(sockets, hc.ws)
+		}
 	}
 	for _, hc := range h.conns {
-		sockets = append(sockets, hc.ws)
+		if hc.ws != nil {
+			sockets = append(sockets, hc.ws)
+		}
 	}
 	h.mu.Unlock()
 
@@ -176,12 +189,94 @@ func (h *HostHub) allowPairAttempt(remoteAddr string) bool {
 	return true
 }
 
-// IsOnline reports whether hostID has an active approved WebSocket tunnel.
+// RegisterLocal registers an in-process local host executor so tool calls dispatch directly
+// without a WebSocket tunnel, and persists the host as approved and online in SQLite.
+func (h *HostHub) RegisterLocal(hostID, userID, name, osName, arch, defaultWS string, workspaces []protocol.WorkspaceInfo, exec LocalHostExecutor) error {
+	now := time.Now().UTC()
+	if h.broker != nil && h.broker.store != nil {
+		if err := h.broker.store.UpsertHost(context.Background(), store.Host{
+			ID:               hostID,
+			UserID:           userID,
+			Name:             name,
+			PublicKey:        "local",
+			Status:           "approved",
+			OS:               osName,
+			Arch:             arch,
+			DefaultWorkspace: defaultWS,
+			Workspaces:       workspaces,
+			Online:           true,
+			LastSeen:         &now,
+		}); err != nil {
+			return err
+		}
+	}
+
+	hc := &hostConn{
+		hostID:     hostID,
+		userID:     userID,
+		name:       name,
+		version:    version.Version,
+		localExec:  exec,
+		pendingRPC: make(map[string]chan protocol.ToolResponse),
+		approvedCh: make(chan bool, 1),
+		closed:     make(chan struct{}),
+	}
+
+	h.mu.Lock()
+	prev := h.conns[hostID]
+	h.conns[hostID] = hc
+	h.mu.Unlock()
+	if prev != nil && prev != hc && prev.ws != nil {
+		_ = prev.ws.CloseNow()
+	}
+	return nil
+}
+
+// SetLocalNotifier attaches a desktop notification callback for a registered local host.
+func (h *HostHub) SetLocalNotifier(hostID string, fn func(protocol.DesktopNotifyPayload)) {
+	h.mu.Lock()
+	if hc, ok := h.conns[hostID]; ok {
+		hc.localNotif = fn
+	}
+	h.mu.Unlock()
+}
+
+// HandleLocalTaskEvent forwards a task lifecycle event from an in-process local host executor to the Broker.
+func (h *HostHub) HandleLocalTaskEvent(hostID string, te protocol.HostTaskEvent) {
+	h.mu.Lock()
+	hc, ok := h.conns[hostID]
+	h.mu.Unlock()
+	if !ok || h.broker == nil {
+		return
+	}
+	sess, err := h.broker.store.GetSessionForUser(context.Background(), te.SessionID, hc.userID)
+	if err != nil || sess.TargetKind != protocol.TargetHost || sess.Target != hc.hostID {
+		return
+	}
+	h.broker.HandleTaskEvent(sandbox.TaskEvent{
+		UserID:    hc.userID,
+		SessionID: te.SessionID,
+		Kind:      te.Kind,
+		Task:      te.Task,
+	})
+}
+
+// IsOnline reports whether hostID has an active approved WebSocket tunnel or local executor.
 func (h *HostHub) IsOnline(hostID string) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	_, ok := h.conns[hostID]
 	return ok
+}
+
+// HostVersion returns the reported build version of an online host, or "".
+func (h *HostHub) HostVersion(hostID string) string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if hc, ok := h.conns[hostID]; ok {
+		return hc.version
+	}
+	return ""
 }
 
 // NotifyApproved promotes a waiting pending host connection to approved+online immediately.
@@ -217,9 +312,11 @@ func (h *HostHub) NotifyRevoked(hostID string) {
 		case pendingHC.approvedCh <- false:
 		default:
 		}
-		_ = pendingHC.ws.CloseNow()
+		if pendingHC.ws != nil {
+			_ = pendingHC.ws.CloseNow()
+		}
 	}
-	if activeHC != nil {
+	if activeHC != nil && activeHC.ws != nil {
 		_ = activeHC.sendTyped(context.Background(), protocol.TunnelAuthStatus, "", protocol.AuthStatus{
 			Status:  "revoked",
 			HostID:  hostID,
@@ -229,13 +326,23 @@ func (h *HostHub) NotifyRevoked(hostID string) {
 	}
 }
 
-// CallTool dispatches a tool request over the WebSocket tunnel to hostID and awaits the response.
-func (h *HostHub) CallTool(ctx context.Context, hostID string, req protocol.ToolRequest) (string, error) {
+// CallToolResponse dispatches a tool request over the WebSocket tunnel to hostID and awaits the full ToolResponse.
+func (h *HostHub) CallToolResponse(ctx context.Context, hostID string, req protocol.ToolRequest) (protocol.ToolResponse, error) {
 	h.mu.Lock()
 	hc, ok := h.conns[hostID]
 	h.mu.Unlock()
 	if !ok {
-		return "", fmt.Errorf("host %q is not connected", hostID)
+		return protocol.ToolResponse{}, fmt.Errorf("host %q is not connected", hostID)
+	}
+	if hc.localExec != nil {
+		resp, err := hc.localExec.HandleToolRequestResponse(ctx, req)
+		if err != nil {
+			return protocol.ToolResponse{}, err
+		}
+		if resp.Error != "" {
+			return protocol.ToolResponse{}, errors.New(resp.Error)
+		}
+		return resp, nil
 	}
 
 	reqID := "rpc_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12]
@@ -252,34 +359,55 @@ func (h *HostHub) CallTool(ctx context.Context, hostID string, req protocol.Tool
 	}()
 
 	if err := hc.sendTyped(ctx, protocol.TunnelToolRequest, reqID, req); err != nil {
-		return "", fmt.Errorf("send tool request to host %q: %w", hostID, err)
+		return protocol.ToolResponse{}, fmt.Errorf("send tool request to host %q: %w", hostID, err)
 	}
 
 	select {
 	case resp := <-respCh:
 		if resp.Error != "" {
-			return "", errors.New(resp.Error)
+			return protocol.ToolResponse{}, errors.New(resp.Error)
 		}
-		return resp.Output, nil
+		return resp, nil
 	case <-hc.closed:
-		return "", fmt.Errorf("host %q disconnected while executing %s", hostID, req.Tool)
+		return protocol.ToolResponse{}, fmt.Errorf("host %q disconnected while executing %s", hostID, req.Tool)
 	case <-ctx.Done():
-		return "", ctx.Err()
+		return protocol.ToolResponse{}, ctx.Err()
 	}
+}
+
+// CallTool dispatches a tool request over the WebSocket tunnel to hostID and awaits its text output.
+func (h *HostHub) CallTool(ctx context.Context, hostID string, req protocol.ToolRequest) (string, error) {
+	resp, err := h.CallToolResponse(ctx, hostID, req)
+	if err != nil {
+		return "", err
+	}
+	return resp.Output, nil
 }
 
 // PushDesktopNotify sends an OS desktop notification payload to all connected hosts for userID.
 func (h *HostHub) PushDesktopNotify(userID string, n protocol.DesktopNotifyPayload) {
 	h.mu.Lock()
-	var targets []*hostConn
+	type target struct {
+		hc    *hostConn
+		local func(protocol.DesktopNotifyPayload)
+	}
+	var targets []target
 	for _, hc := range h.conns {
 		if hc.userID == userID {
-			targets = append(targets, hc)
+			targets = append(targets, target{hc, hc.localNotif})
 		}
 	}
 	h.mu.Unlock()
 
-	for _, hc := range targets {
+	for _, t := range targets {
+		hc := t.hc
+		if t.local != nil {
+			go t.local(n)
+			continue
+		}
+		if hc.ws == nil {
+			continue
+		}
 		go func(c *hostConn) {
 			_ = c.sendTyped(context.Background(), protocol.TunnelDesktopNotify, "", n)
 		}(hc)
@@ -431,6 +559,7 @@ func (h *HostHub) HandleHostWS(w http.ResponseWriter, r *http.Request) {
 	hc.hostID = hostRec.ID
 	hc.userID = hostRec.UserID
 	hc.name = hostRec.Name
+	hc.version = strings.TrimSpace(resp.Version)
 
 	// Spawn a continuous reader goroutine so Pong frames and peer disconnects are always processed,
 	// including during pendingWait and while keepalive pings run.
@@ -489,7 +618,7 @@ func (h *HostHub) HandleHostWS(w http.ResponseWriter, r *http.Request) {
 		prevPending := h.pending[hostRec.ID]
 		h.pending[hostRec.ID] = hc
 		h.mu.Unlock()
-		if prevPending != nil && prevPending != hc {
+		if prevPending != nil && prevPending != hc && prevPending.ws != nil {
 			_ = prevPending.ws.CloseNow()
 		}
 		defer func() {
@@ -551,7 +680,7 @@ func (h *HostHub) HandleHostWS(w http.ResponseWriter, r *http.Request) {
 	prev := h.conns[hostRec.ID]
 	h.conns[hostRec.ID] = hc
 	h.mu.Unlock()
-	if prev != nil && prev != hc {
+	if prev != nil && prev != hc && prev.ws != nil {
 		_ = prev.ws.CloseNow()
 	}
 
@@ -589,7 +718,7 @@ func (h *HostHub) HandleHostWS(w http.ResponseWriter, r *http.Request) {
 		Timestamp: time.Now().UTC(),
 	})
 
-	slog.Info("tether-host connected", "host_id", hostRec.ID, "name", hostRec.Name, "user_id", hostRec.UserID)
+	slog.Info("tether-host connected", "host_id", hostRec.ID, "name", hostRec.Name, "user_id", hostRec.UserID, "version", hc.version)
 
 	// Offload disk-heavy config_sync writes to a serialized per-connection worker so the WS read loop
 	// never blocks incoming tool_response frames.

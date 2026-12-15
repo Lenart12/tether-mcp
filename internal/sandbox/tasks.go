@@ -16,6 +16,7 @@ import (
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/pkg/stdcopy"
 
+	"github.com/Lenart12/tether-mcp/internal/fileops"
 	"github.com/Lenart12/tether-mcp/internal/protocol"
 )
 
@@ -35,66 +36,6 @@ type TaskEvent struct {
 // TaskEventHandler receives async task lifecycle notifications.
 type TaskEventHandler func(TaskEvent)
 
-// ringBuffer is a thread-safe bounded tail buffer.
-type ringBuffer struct {
-	mu    sync.Mutex
-	max   int
-	buf   []byte
-	total int64
-	trim  bool
-}
-
-func newRingBuffer(maxBytes int) *ringBuffer {
-	return &ringBuffer{
-		max: maxBytes,
-		buf: make([]byte, 0, maxBytes),
-	}
-}
-
-// Total returns how many bytes were ever written, including those trimmed from the buffer.
-func (r *ringBuffer) Total() int64 {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.total
-}
-
-func (r *ringBuffer) Write(p []byte) (int, error) {
-	if len(p) == 0 {
-		return 0, nil
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.total += int64(len(p))
-	if len(p) >= r.max {
-		r.buf = append(r.buf[:0], p[len(p)-r.max:]...)
-		r.trim = true
-		return len(p), nil
-	}
-	overflow := len(r.buf) + len(p) - r.max
-	if overflow > 0 {
-		copy(r.buf, r.buf[overflow:])
-		r.buf = r.buf[:len(r.buf)-overflow]
-		r.trim = true
-	}
-	r.buf = append(r.buf, p...)
-	return len(p), nil
-}
-
-func (r *ringBuffer) Tail(maxBytes int) (string, int64, bool) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	trimmed := r.trim
-	data := r.buf
-	if maxBytes > 0 && len(data) > maxBytes {
-		data = data[len(data)-maxBytes:]
-		trimmed = true
-	}
-	if trimmed {
-		data = trimUTF8StartBytes(data)
-	}
-	return string(data), r.total, trimmed
-}
-
 type taskHandle struct {
 	mu           sync.Mutex
 	eventMu      sync.Mutex
@@ -110,8 +51,8 @@ type taskHandle struct {
 	exitCode     *int
 	startedAt    time.Time
 	endedAt      *time.Time
-	stdout       *ringBuffer
-	stderr       *ringBuffer
+	stdout       *fileops.RingBuffer
+	stderr       *fileops.RingBuffer
 	attach       *types.HijackedResponse
 	stopped      bool
 	suppressExit bool
@@ -161,6 +102,42 @@ func (t *taskHandle) snapshot(tailBytes int) protocol.TaskInfo {
 		StderrBytes:   errBytes,
 		StdoutTrimmed: outTrim,
 		StderrTrimmed: errTrim,
+	}
+}
+
+func (t *taskHandle) snapshotSince(outOffset, errOffset int64) protocol.TaskInfo {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	stdout, outBytes, outGap := t.stdout.Since(outOffset)
+	stderr, errBytes, errGap := t.stderr.Since(errOffset)
+
+	var exitCopy *int
+	if t.exitCode != nil {
+		v := *t.exitCode
+		exitCopy = &v
+	}
+	var endCopy *time.Time
+	if t.endedAt != nil {
+		v := *t.endedAt
+		endCopy = &v
+	}
+
+	return protocol.TaskInfo{
+		ID:            t.id,
+		SessionID:     t.sessionID,
+		Command:       t.command,
+		Cwd:           t.cwd,
+		State:         t.state,
+		ExitCode:      exitCopy,
+		StartedAt:     t.startedAt,
+		EndedAt:       endCopy,
+		Stdout:        stdout,
+		Stderr:        stderr,
+		StdoutBytes:   outBytes,
+		StderrBytes:   errBytes,
+		StdoutTrimmed: outGap,
+		StderrTrimmed: errGap,
 	}
 }
 
@@ -231,7 +208,7 @@ func (m *Manager) ManageTask(ctx context.Context, userID, containerID, workspace
 	case "poll":
 		return m.taskPoll(ctx, containerID, p)
 	case "send_input":
-		return m.taskSendInput(p)
+		return m.taskSendInput(ctx, containerID, p)
 	case "stop":
 		return m.taskStop(ctx, p)
 	case "list":
@@ -267,6 +244,7 @@ fi`
 		AttachStdout: true,
 		AttachStderr: true,
 		Tty:          false,
+		Env:          []string{"PYTHONUNBUFFERED=1"},
 		WorkingDir:   workdir,
 		Cmd:          []string{"/bin/sh", "-c", wrapper, "--", pidFile, command},
 	})
@@ -290,8 +268,8 @@ fi`
 		cwd:         workdir,
 		state:       "running",
 		startedAt:   time.Now().UTC(),
-		stdout:      newRingBuffer(taskRingBufferBytes),
-		stderr:      newRingBuffer(taskRingBufferBytes),
+		stdout:      fileops.NewRingBuffer(taskRingBufferBytes),
+		stderr:      fileops.NewRingBuffer(taskRingBufferBytes),
 		attach:      &attach,
 		promoted:    promoted,
 		doneCh:      make(chan struct{}),
@@ -441,10 +419,54 @@ func (m *Manager) getTaskHandle(sessionID, taskID string) (*taskHandle, error) {
 	return h, nil
 }
 
+func waitForTaskOutput(ctx context.Context, h *taskHandle, startTotal int64, wait, idle time.Duration) {
+	select {
+	case <-h.doneCh:
+		return
+	default:
+	}
+
+	deadline := time.NewTimer(wait)
+	defer deadline.Stop()
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
+
+	lastTotal := startTotal
+	var lastChange time.Time
+
+	for {
+		select {
+		case <-h.doneCh:
+			return
+		case <-deadline.C:
+			return
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			cur := h.stdout.Total() + h.stderr.Total()
+			if cur != lastTotal {
+				lastTotal = cur
+				lastChange = time.Now()
+			} else if !lastChange.IsZero() && time.Since(lastChange) >= idle {
+				return
+			}
+		}
+	}
+}
+
 func (m *Manager) taskPoll(ctx context.Context, containerID string, p protocol.ManageTaskParams) (string, error) {
 	h, err := m.getTaskHandle(p.SessionID, p.TaskID)
 	if err != nil {
 		return "", err
+	}
+	if p.WaitMs > 0 {
+		outOffset := h.stdout.Total()
+		errOffset := h.stderr.Total()
+		wait, idle := protocol.ClampTaskWait(p.WaitMs, p.IdleMs)
+		waitForTaskOutput(ctx, h, outOffset+errOffset, wait, idle)
+		snap := h.snapshotSince(outOffset, errOffset)
+		b, _ := json.MarshalIndent(snap, "", "  ")
+		return m.spillIfLarge(ctx, containerID, string(b), "task-"+h.id)
 	}
 	tailBytes := p.TailBytes
 	if tailBytes <= 0 {
@@ -455,7 +477,7 @@ func (m *Manager) taskPoll(ctx context.Context, containerID string, p protocol.M
 	return m.spillIfLarge(ctx, containerID, string(b), "task-"+h.id)
 }
 
-func (m *Manager) taskSendInput(p protocol.ManageTaskParams) (string, error) {
+func (m *Manager) taskSendInput(ctx context.Context, containerID string, p protocol.ManageTaskParams) (string, error) {
 	h, err := m.getTaskHandle(p.SessionID, p.TaskID)
 	if err != nil {
 		return "", err
@@ -469,8 +491,21 @@ func (m *Manager) taskSendInput(p protocol.ManageTaskParams) (string, error) {
 	conn := h.attach.Conn
 	h.mu.Unlock()
 
+	var outOffset, errOffset int64
+	if p.WaitMs > 0 {
+		outOffset = h.stdout.Total()
+		errOffset = h.stderr.Total()
+	}
+
 	if _, err := io.WriteString(conn, p.Input); err != nil {
 		return "", fmt.Errorf("write stdin to task %q: %w", h.id, err)
+	}
+	if p.WaitMs > 0 {
+		wait, idle := protocol.ClampTaskWait(p.WaitMs, p.IdleMs)
+		waitForTaskOutput(ctx, h, outOffset+errOffset, wait, idle)
+		snap := h.snapshotSince(outOffset, errOffset)
+		b, _ := json.MarshalIndent(snap, "", "  ")
+		return m.spillIfLarge(ctx, containerID, string(b), "task-"+h.id)
 	}
 	return fmt.Sprintf("Sent %d bytes to task %s stdin.", len(p.Input), h.id), nil
 }

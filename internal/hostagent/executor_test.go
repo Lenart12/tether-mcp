@@ -1,8 +1,13 @@
 package hostagent
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
 	"encoding/json"
+	"image"
+	"image/color"
+	"image/png"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,6 +16,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/Lenart12/tether-mcp/internal/fileops"
+	"github.com/Lenart12/tether-mcp/internal/media"
 	"github.com/Lenart12/tether-mcp/internal/protocol"
 )
 
@@ -156,7 +163,7 @@ func TestExecutorTaskConcurrencyTimeoutUTF8AndParity(t *testing.T) {
 	wg.Wait()
 
 	// 6. UTF-8 ringBuffer truncation keeps valid UTF-8.
-	rb := newRingBuffer(16)
+	rb := fileops.NewRingBuffer(16)
 	_, _ = rb.Write([]byte("čšžčšžčšžčšžčšž"))
 	tail, _, trimmed := rb.Tail(7)
 	if !trimmed || !utf8.ValidString(tail) {
@@ -371,5 +378,473 @@ func TestTaskOutputStreaming(t *testing.T) {
 	}
 	if silent := events["sess_silent"]; len(silent) != 2 {
 		t.Fatalf("expected no task_updated for a task without output, got %+v", silent)
+	}
+}
+
+func TestHostDenyConfigDir(t *testing.T) {
+	home := t.TempDir()
+	ws := t.TempDir()
+	cfgDir := filepath.Join(home, ".config", "tether-host")
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	idFile := filepath.Join(cfgDir, "identity.json")
+	if err := os.WriteFile(idFile, []byte(`{"secret":"key"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	exec := NewExecutor(nil)
+	exec.SetHomeDir(home)
+
+	// Direct access to config dir files must be denied across view/create/edit.
+	if _, err := exec.viewFile(ws, protocol.ViewFileParams{Path: idFile}); err == nil || !strings.Contains(err.Error(), "permission denied") {
+		t.Fatalf("expected permission denied on direct viewFile, got %v", err)
+	}
+	if _, err := exec.createFile(ws, protocol.CreateFileParams{Path: filepath.Join(cfgDir, "new.json"), Content: "x"}); err == nil || !strings.Contains(err.Error(), "permission denied") {
+		t.Fatalf("expected permission denied on direct createFile, got %v", err)
+	}
+	if _, err := exec.editFile(ws, protocol.EditFileParams{Path: idFile, OldText: "key", NewText: "pwn"}); err == nil || !strings.Contains(err.Error(), "permission denied") {
+		t.Fatalf("expected permission denied on direct editFile, got %v", err)
+	}
+
+	// Symlink to an existing file inside config dir must also be denied.
+	fileLink := filepath.Join(ws, "link-id.json")
+	if err := os.Symlink(idFile, fileLink); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := exec.viewFile(ws, protocol.ViewFileParams{Path: "link-id.json"}); err == nil || !strings.Contains(err.Error(), "permission denied") {
+		t.Fatalf("expected permission denied on symlinked viewFile, got %v", err)
+	}
+	if _, err := exec.editFile(ws, protocol.EditFileParams{Path: "link-id.json", OldText: "key", NewText: "pwn"}); err == nil || !strings.Contains(err.Error(), "permission denied") {
+		t.Fatalf("expected permission denied on symlinked editFile, got %v", err)
+	}
+
+	// Symlink to the config dir itself must block creating new files inside it.
+	dirLink := filepath.Join(ws, "cfg-link")
+	if err := os.Symlink(cfgDir, dirLink); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := exec.createFile(ws, protocol.CreateFileParams{Path: filepath.Join("cfg-link", "injected.json"), Content: "bad"}); err == nil || !strings.Contains(err.Error(), "permission denied") {
+		t.Fatalf("expected permission denied on createFile through dir symlink, got %v", err)
+	}
+}
+
+func TestHostSpillDirectoryInUserCache(t *testing.T) {
+	cacheRoot := t.TempDir()
+	t.Setenv("XDG_CACHE_HOME", cacheRoot)
+
+	exec := NewExecutor(nil)
+	big := strings.Repeat("A", fileops.MaxInlineBytes+512)
+	out := exec.spillIfLarge(big, "cmd")
+
+	wantDir := filepath.Join(cacheRoot, "tether-host", "spill")
+	if !strings.Contains(out, wantDir) {
+		t.Fatalf("expected spill path inside %s, got:\n%s", wantDir, out)
+	}
+	info, err := os.Stat(wantDir)
+	if err != nil {
+		t.Fatalf("stat spill dir: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o700 {
+		t.Fatalf("expected spill dir mode 0700, got %04o", perm)
+	}
+	entries, err := os.ReadDir(wantDir)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("expected 1 spill file in %s, got entries=%v err=%v", wantDir, entries, err)
+	}
+	finfo, err := entries[0].Info()
+	if err != nil || finfo.Mode().Perm() != 0o600 {
+		t.Fatalf("expected spill file mode 0600, got %v err=%v", finfo.Mode().Perm(), err)
+	}
+}
+
+func TestHostViewFileReadCap(t *testing.T) {
+	ws := t.TempDir()
+	huge := filepath.Join(ws, "huge.bin")
+	f, err := os.Create(huge)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(fileops.MaxReadBytes + 1); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	_ = f.Close()
+
+	exec := NewExecutor(nil)
+	if _, err := exec.viewFile(ws, protocol.ViewFileParams{Path: "huge.bin"}); err == nil || !strings.Contains(err.Error(), "exceeds maximum readable size") {
+		t.Fatalf("expected max readable size error, got %v", err)
+	}
+}
+
+func TestHostAtomicFileWrites(t *testing.T) {
+	ws := t.TempDir()
+	exec := NewExecutor(nil)
+
+	if _, err := exec.createFile(ws, protocol.CreateFileParams{
+		Path:    "data.txt",
+		Content: "line1\nline2\n",
+	}); err != nil {
+		t.Fatalf("createFile: %v", err)
+	}
+	target := filepath.Join(ws, "data.txt")
+	if err := os.Chmod(target, 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := exec.editFile(ws, protocol.EditFileParams{
+		Path:    "data.txt",
+		OldText: "line2",
+		NewText: "line2-updated",
+	}); err != nil {
+		t.Fatalf("editFile: %v", err)
+	}
+
+	got, err := os.ReadFile(target)
+	if err != nil || string(got) != "line1\nline2-updated\n" {
+		t.Fatalf("unexpected content after edit: %q err=%v", string(got), err)
+	}
+	info, err := os.Stat(target)
+	if err != nil || info.Mode().Perm() != 0o750 {
+		t.Fatalf("expected preserved mode 0750, got %04o err=%v", info.Mode().Perm(), err)
+	}
+
+	entries, err := os.ReadDir(ws)
+	if err != nil || len(entries) != 1 || entries[0].Name() != "data.txt" {
+		t.Fatalf("expected no leftover temp files in %s, got %v err=%v", ws, entries, err)
+	}
+}
+
+func TestHostEditFileMultiHunkCRLFAndHints(t *testing.T) {
+	ws := t.TempDir()
+	exec := NewExecutor(nil)
+
+	target := filepath.Join(ws, "multi.txt")
+	orig := "alpha\r\nbeta\r\ngamma\r\ndelta\r\n"
+	if err := os.WriteFile(target, []byte(orig), 0o640); err != nil {
+		t.Fatal(err)
+	}
+
+	// Atomic rollback when a later hunk fails, with whitespace/fuzzy miss hint.
+	_, err := exec.editFile(ws, protocol.EditFileParams{
+		Path: "multi.txt",
+		Edits: []protocol.EditHunk{
+			{OldText: "alpha", NewText: "ALPHA"},
+			{OldText: "  beta  ", NewText: "BETA"},
+		},
+	})
+	if err == nil || !strings.Contains(err.Error(), "edits[1]:") || !strings.Contains(err.Error(), "whitespace-only mismatch") {
+		t.Fatalf("expected edits[1] whitespace miss hint error, got %v", err)
+	}
+	got, err := os.ReadFile(target)
+	if err != nil || string(got) != orig {
+		t.Fatalf("expected file unchanged after failed multi-hunk edit, got %q err=%v", string(got), err)
+	}
+
+	// Multi-hunk edit with LF hunks on a CRLF file preserves CRLF and file mode.
+	out, err := exec.editFile(ws, protocol.EditFileParams{
+		Path: "multi.txt",
+		Edits: []protocol.EditHunk{
+			{OldText: "alpha\nbeta", NewText: "ALPHA\nBETA"},
+			{OldText: "delta", NewText: "DELTA"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("multi-hunk edit failed: %v", err)
+	}
+	if !strings.Contains(out, "(2 replacement(s))") || !strings.Contains(out, "-alpha") || !strings.Contains(out, "+ALPHA") {
+		t.Fatalf("unexpected edit output:\n%s", out)
+	}
+	got, err = os.ReadFile(target)
+	want := "ALPHA\r\nBETA\r\ngamma\r\nDELTA\r\n"
+	if err != nil || string(got) != want {
+		t.Fatalf("expected CRLF-preserved content %q, got %q err=%v", want, string(got), err)
+	}
+	info, err := os.Stat(target)
+	if err != nil || info.Mode().Perm() != 0o640 {
+		t.Fatalf("expected preserved mode 0640, got %04o err=%v", info.Mode().Perm(), err)
+	}
+}
+
+func TestHostManageTaskWaitIdleAndUnbuffered(t *testing.T) {
+	ws := t.TempDir()
+	ctx := context.Background()
+	exec := NewExecutor(nil)
+	t.Cleanup(exec.StopAllTasks)
+
+	// 1. PYTHONUNBUFFERED=1 is set in shell commands.
+	envOut, err := exec.runCommand(ctx, "sess_env", ws, protocol.RunCommandParams{
+		Command: `printf "PY=%s" "$PYTHONUNBUFFERED"`,
+		Timeout: 5,
+	})
+	if err != nil || !strings.Contains(envOut, "PY=1") {
+		t.Fatalf("expected PYTHONUNBUFFERED=1 in shell env, err=%v out=%q", err, envOut)
+	}
+
+	// 2. Interactive send_input with wait_ms + idle_ms returns only delta output.
+	startRaw, err := exec.manageTask(ctx, "sess_wait", ws, protocol.ManageTaskParams{
+		Action:  "start",
+		Command: `while IFS= read -r line; do echo "ECHO:$line"; done`,
+	})
+	if err != nil {
+		t.Fatalf("start interactive task: %v", err)
+	}
+	var started protocol.TaskInfo
+	if err := json.Unmarshal([]byte(startRaw), &started); err != nil {
+		t.Fatalf("unmarshal start: %v", err)
+	}
+
+	firstRaw, err := exec.manageTask(ctx, "sess_wait", ws, protocol.ManageTaskParams{
+		Action: "send_input",
+		TaskID: started.ID,
+		Input:  "one\n",
+		WaitMs: 3000,
+		IdleMs: 100,
+	})
+	if err != nil {
+		t.Fatalf("first send_input: %v", err)
+	}
+	var firstSnap protocol.TaskInfo
+	if err := json.Unmarshal([]byte(firstRaw), &firstSnap); err != nil {
+		t.Fatalf("unmarshal first send_input: %v", err)
+	}
+	if firstSnap.State != "running" || !strings.Contains(firstSnap.Stdout, "ECHO:one") {
+		t.Fatalf("expected ECHO:one in first delta, got %+v", firstSnap)
+	}
+
+	secondRaw, err := exec.manageTask(ctx, "sess_wait", ws, protocol.ManageTaskParams{
+		Action: "send_input",
+		TaskID: started.ID,
+		Input:  "two\n",
+		WaitMs: 3000,
+		IdleMs: 100,
+	})
+	if err != nil {
+		t.Fatalf("second send_input: %v", err)
+	}
+	var secondSnap protocol.TaskInfo
+	if err := json.Unmarshal([]byte(secondRaw), &secondSnap); err != nil {
+		t.Fatalf("unmarshal second send_input: %v", err)
+	}
+	if !strings.Contains(secondSnap.Stdout, "ECHO:two") || strings.Contains(secondSnap.Stdout, "ECHO:one") {
+		t.Fatalf("expected only ECHO:two in second delta, got %+v", secondSnap)
+	}
+
+	// 3. poll with wait_ms + idle_ms captures delayed output delta.
+	pollStartRaw, err := exec.manageTask(ctx, "sess_poll_wait", ws, protocol.ManageTaskParams{
+		Action:  "start",
+		Command: `echo initial; sleep 0.15; echo delayed-delta; sleep 5`,
+	})
+	if err != nil {
+		t.Fatalf("start poll task: %v", err)
+	}
+	var pollTask protocol.TaskInfo
+	if err := json.Unmarshal([]byte(pollStartRaw), &pollTask); err != nil {
+		t.Fatalf("unmarshal poll start: %v", err)
+	}
+	// Let "initial" flush first, then wait for "delayed-delta".
+	time.Sleep(50 * time.Millisecond)
+	pollDeltaRaw, err := exec.manageTask(ctx, "sess_poll_wait", ws, protocol.ManageTaskParams{
+		Action: "poll",
+		TaskID: pollTask.ID,
+		WaitMs: 3000,
+		IdleMs: 100,
+	})
+	if err != nil {
+		t.Fatalf("poll with wait_ms: %v", err)
+	}
+	var pollDelta protocol.TaskInfo
+	if err := json.Unmarshal([]byte(pollDeltaRaw), &pollDelta); err != nil {
+		t.Fatalf("unmarshal poll delta: %v", err)
+	}
+	if !strings.Contains(pollDelta.Stdout, "delayed-delta") {
+		t.Fatalf("expected delayed-delta in poll wait output, got %+v", pollDelta)
+	}
+}
+
+func TestHostViewFileNegativeTailAndLargeSeek(t *testing.T) {
+	ws := t.TempDir()
+	exec := NewExecutor(nil)
+
+	// 1. Normal file (<= 32 MiB) negative start_line returns exact line numbers.
+	smallPath := filepath.Join(ws, "log.txt")
+	if err := os.WriteFile(smallPath, []byte("l1\nl2\nl3\nl4\nl5\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.viewFile(ws, protocol.ViewFileParams{Path: "log.txt", StartLine: -2})
+	if err != nil {
+		t.Fatalf("tail small file: %v", err)
+	}
+	if !strings.Contains(out, "(lines 4-5 of 5)") || !strings.Contains(out, "4 | l4") || !strings.Contains(out, "5 | l5") || strings.Contains(out, "l3") {
+		t.Fatalf("unexpected small tail output:\n%s", out)
+	}
+
+	// 2. Large (> 32 MiB) sparse file seeks to final 2 MiB chunk and drops partial first line.
+	hugePath := filepath.Join(ws, "huge.log")
+	f, err := os.Create(hugePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(fileops.MaxReadBytes + 1024); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	if _, err := f.Seek(0, 2); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString("\ntail-a\ntail-b\ntail-c\n"); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	_ = f.Close()
+
+	hugeOut, err := exec.viewFile(ws, protocol.ViewFileParams{Path: "huge.log", StartLine: -2})
+	if err != nil {
+		t.Fatalf("tail huge file: %v", err)
+	}
+	if !strings.Contains(hugeOut, "final 2 MiB tail chunk") || !strings.Contains(hugeOut, "tail-b") || !strings.Contains(hugeOut, "tail-c") || strings.Contains(hugeOut, "tail-a") {
+		t.Fatalf("unexpected huge tail output:\n%s", hugeOut)
+	}
+}
+
+func writeMinimalDOCX(t *testing.T, path string, paragraphs []string) {
+	t.Helper()
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(f)
+	w, err := zw.Create("word/document.xml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var b strings.Builder
+	b.WriteString(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>`)
+	b.WriteString(`<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>`)
+	for _, p := range paragraphs {
+		b.WriteString(`<w:p><w:r><w:t>`)
+		b.WriteString(p)
+		b.WriteString(`</w:t></w:r></w:p>`)
+	}
+	b.WriteString(`</w:body></w:document>`)
+	if _, err := w.Write([]byte(b.String())); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestHostViewFileDocumentExtraction(t *testing.T) {
+	ws := t.TempDir()
+	outside := t.TempDir()
+
+	docxPath := filepath.Join(ws, "spec.docx")
+	writeMinimalDOCX(t, docxPath, []string{"First heading", "Second paragraph", "Third line"})
+
+	secretDocx := filepath.Join(outside, "secret.docx")
+	writeMinimalDOCX(t, secretDocx, []string{"Top secret"})
+	escapeLink := filepath.Join(ws, "escape.docx")
+	if err := os.Symlink(secretDocx, escapeLink); err != nil {
+		t.Fatal(err)
+	}
+
+	exec := NewExecutor(nil)
+	exec.extractFunc = func(ctx context.Context, path string) (string, error) {
+		return media.ExtractFile(ctx, path, media.DefaultLimits())
+	}
+	exec.SetPolicy(HostPolicy{
+		SecurityMode:   SecurityModeJailed,
+		AllowShell:     false,
+		HomeDir:        t.TempDir(),
+		WorkspaceRoots: []string{ws},
+	})
+
+	out, err := exec.viewFile(ws, protocol.ViewFileParams{Path: "spec.docx"})
+	if err != nil {
+		t.Fatalf("viewFile docx: %v", err)
+	}
+	if !strings.Contains(out, "First heading") || !strings.Contains(out, "Second paragraph") || !strings.Contains(out, "Third line") {
+		t.Fatalf("unexpected docx view output:\n%s", out)
+	}
+
+	tailOut, err := exec.viewFile(ws, protocol.ViewFileParams{Path: "spec.docx", StartLine: -3})
+	if err != nil {
+		t.Fatalf("viewFile docx tail: %v", err)
+	}
+	if !strings.Contains(tailOut, "Second paragraph") || !strings.Contains(tailOut, "Third line") || strings.Contains(tailOut, "First heading") {
+		t.Fatalf("unexpected docx tail output:\n%s", tailOut)
+	}
+
+	// Jailed mode must block symlink escaping the workspace before invoking extractor.
+	if _, err := exec.viewFile(ws, protocol.ViewFileParams{Path: "escape.docx"}); err == nil {
+		t.Fatalf("expected jailed mode to block symlinked escape.docx")
+	}
+}
+
+func makeTestPNG(t *testing.T, w, h int) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	img.Set(0, 0, color.RGBA{R: 255, G: 0, B: 0, A: 255})
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("encode png: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func TestHostViewFileImage(t *testing.T) {
+	ctx := context.Background()
+	ws := t.TempDir()
+
+	pngBytes := makeTestPNG(t, 16, 12)
+	pngPath := filepath.Join(ws, "logo.png")
+	if err := os.WriteFile(pngPath, pngBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Build an oversized (> 2 MiB) PNG by appending trailing bytes after a valid PNG header.
+	bigBytes := make([]byte, media.MaxImageBytes+1024)
+	copy(bigBytes, pngBytes)
+	bigPath := filepath.Join(ws, "huge.png")
+	if err := os.WriteFile(bigPath, bigBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	exec := NewExecutor(nil)
+
+	params, _ := json.Marshal(protocol.ViewFileParams{Path: "logo.png"})
+	resp, err := exec.HandleToolRequestResponse(ctx, protocol.ToolRequest{
+		Workspace: ws,
+		Tool:      "view_file",
+		Params:    params,
+	})
+	if err != nil {
+		t.Fatalf("HandleToolRequestResponse png: %v", err)
+	}
+	if resp.Image == nil {
+		t.Fatalf("expected non-nil Image in ToolResponse")
+	}
+	if resp.Image.MimeType != "image/png" || resp.Image.Width != 16 || resp.Image.Height != 12 || resp.Image.Size != int64(len(pngBytes)) {
+		t.Fatalf("unexpected image metadata: %+v", resp.Image)
+	}
+	if !bytes.Equal(resp.Image.Data, pngBytes) {
+		t.Fatalf("image bytes mismatch")
+	}
+	if !strings.Contains(resp.Output, "image/png 16x12") {
+		t.Fatalf("unexpected image caption: %q", resp.Output)
+	}
+
+	bigParams, _ := json.Marshal(protocol.ViewFileParams{Path: "huge.png"})
+	if _, err := exec.HandleToolRequestResponse(ctx, protocol.ToolRequest{
+		Workspace: ws,
+		Tool:      "view_file",
+		Params:    bigParams,
+	}); err == nil || !strings.Contains(err.Error(), "2 MiB") || !strings.Contains(err.Error(), "run_command") {
+		t.Fatalf("expected >2 MiB resize error, got: %v", err)
 	}
 }

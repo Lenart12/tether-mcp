@@ -621,12 +621,13 @@ func (b *Broker) ReadSessionFile(ctx context.Context, userID, sessionID, filePat
 		return "", errors.New("path is required")
 	}
 	if sess.State == "active" && sess.TargetKind == protocol.TargetSandbox && b.sandbox != nil && sess.ContainerID != "" {
-		return b.sandbox.ViewFile(ctx, sess.ContainerID, sess.Workspace, protocol.ViewFileParams{
+		out, _, err := b.sandbox.ViewFile(ctx, sess.ContainerID, sess.Workspace, protocol.ViewFileParams{
 			SessionID: sessionID,
 			Path:      filePath,
 			StartLine: 1,
 			EndLine:   600,
 		})
+		return out, err
 	}
 	if sess.State == "active" && sess.TargetKind == protocol.TargetHost {
 		return b.callHostTool(ctx, sess.Target, sess.ID, sess.Workspace, "view_file", protocol.ViewFileParams{

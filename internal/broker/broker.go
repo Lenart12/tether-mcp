@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -15,9 +16,12 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/Lenart12/tether-mcp/internal/auth"
+	"github.com/Lenart12/tether-mcp/internal/fileops"
 	"github.com/Lenart12/tether-mcp/internal/protocol"
+	"github.com/Lenart12/tether-mcp/internal/safety"
 	"github.com/Lenart12/tether-mcp/internal/sandbox"
 	"github.com/Lenart12/tether-mcp/internal/store"
+	"github.com/Lenart12/tether-mcp/internal/version"
 )
 
 // TargetUnavailableError is returned when init_workspace is called with an unknown or offline target.
@@ -37,23 +41,28 @@ type Config struct {
 	DefaultWorkspace string
 	IdleTTL          time.Duration
 	DataDir          string
+	Standalone       bool
 }
 
 // Broker coordinates per-user sessions, target discovery, hard-gated tool dispatch,
 // async tasks, event injection, handoffs, sandboxes, and paired desktop hosts.
 type Broker struct {
-	store   *store.Store
-	sandbox sandbox.Runtime
-	events  *EventHub
-	hosts   *HostHub
-	cfg     Config
-	authMu  sync.RWMutex
-	authSrv *auth.Server
+	store               *store.Store
+	sandbox             sandbox.Runtime
+	events              *EventHub
+	hosts               *HostHub
+	approvals           *safety.ApprovalManager
+	approvalWaitTimeout time.Duration
+	cfg                 Config
+	authMu              sync.RWMutex
+	authSrv             *auth.Server
 	// ponytail: one global lock serializes sandbox wake-ups; per-session locks if wakes ever contend.
 	wakeMu       sync.Mutex
 	runningMu    sync.Mutex
 	runningCalls map[string]map[string]protocol.ToolCallLog // sessionID -> callID -> log
 }
+
+const defaultApprovalWaitTimeout = 20 * time.Second
 
 // New creates a new Broker instance and wires sandbox task lifecycle events into the EventHub.
 func New(st *store.Store, rt sandbox.Runtime, cfg Config) *Broker {
@@ -64,10 +73,12 @@ func New(st *store.Store, rt sandbox.Runtime, cfg Config) *Broker {
 		cfg.IdleTTL = 30 * time.Minute
 	}
 	b := &Broker{
-		store:   st,
-		sandbox: rt,
-		events:  NewEventHub(),
-		cfg:     cfg,
+		store:               st,
+		sandbox:             rt,
+		events:              NewEventHub(),
+		approvals:           safety.NewApprovalManager(safety.DefaultApprovalTTL),
+		approvalWaitTimeout: defaultApprovalWaitTimeout,
+		cfg:                 cfg,
 	}
 	b.hosts = NewHostHub(b)
 	b.events.SetIdleAlertHandler(func(userID, sessionID, title, body string) {
@@ -92,6 +103,11 @@ func (b *Broker) Events() *EventHub {
 // Hosts returns the Broker's HostHub for /ws/host connections and remote tool dispatch.
 func (b *Broker) Hosts() *HostHub {
 	return b.hosts
+}
+
+// Approvals returns the Broker's server-side command approval manager.
+func (b *Broker) Approvals() *safety.ApprovalManager {
+	return b.approvals
 }
 
 // SetAuthServer attaches the embedded auth.Server so HostHub can mint host-bound UI JWTs.
@@ -164,11 +180,12 @@ func (b *Broker) HandleSessionReaped(sess protocol.SessionInfo) {
 	})
 }
 
-// ListTargets returns "sandbox" plus the user's approved paired hosts, including known workspaces per target.
+// ListTargets returns "sandbox" (unless Standalone) plus the user's approved paired hosts, including known workspaces per target.
 func (b *Broker) ListTargets(ctx context.Context, userID string) ([]protocol.TargetInfo, error) {
-	sbxWorkspaces, _ := b.ListUserWorkspaces(userID)
-	targets := []protocol.TargetInfo{
-		{
+	var targets []protocol.TargetInfo
+	if !b.cfg.Standalone {
+		sbxWorkspaces, _ := b.ListUserWorkspaces(userID)
+		targets = append(targets, protocol.TargetInfo{
 			ID:               "sandbox",
 			Name:             "sandbox",
 			Kind:             protocol.TargetSandbox,
@@ -176,7 +193,7 @@ func (b *Broker) ListTargets(ctx context.Context, userID string) ([]protocol.Tar
 			OS:               "linux",
 			DefaultWorkspace: b.cfg.DefaultWorkspace,
 			Workspaces:       sbxWorkspaces,
-		},
+		})
 	}
 
 	hosts, err := b.store.ListApprovedHostsByUser(ctx, userID)
@@ -310,10 +327,14 @@ func (b *Broker) allocateSession(ctx context.Context, user *store.User, target, 
 
 	// Ephemeral Docker sandbox target.
 	if strings.EqualFold(target, "sandbox") {
-		if b.sandbox == nil {
+		if b.cfg.Standalone || b.sandbox == nil {
+			reason := "sandbox runtime is not available on this broker"
+			if b.cfg.Standalone {
+				reason = "cloud sandbox is not available in standalone mode"
+			}
 			return nil, &TargetUnavailableError{
 				Target:  target,
-				Reason:  "sandbox runtime is not available on this broker",
+				Reason:  reason,
 				Targets: targets,
 			}
 		}
@@ -623,16 +644,16 @@ func (b *Broker) runWorkspaceSetup(ctx context.Context, userID string, sess *pro
 	return fmt.Sprintf("Started /workspace/%s as background task %s; wait for it (manage_task poll) before relying on what it installs.", workspaceSetupScript, task.ID)
 }
 
-func (b *Broker) callHostTool(ctx context.Context, hostID, sessionID, workspace, tool string, params any) (string, error) {
+func (b *Broker) callHostToolResponse(ctx context.Context, hostID, sessionID, workspace, tool string, params any) (protocol.ToolResponse, error) {
 	var rawParams json.RawMessage
 	if params != nil {
 		data, err := json.Marshal(params)
 		if err != nil {
-			return "", fmt.Errorf("marshal host tool params: %w", err)
+			return protocol.ToolResponse{}, fmt.Errorf("marshal host tool params: %w", err)
 		}
 		rawParams = data
 	}
-	return b.hosts.CallTool(ctx, hostID, protocol.ToolRequest{
+	return b.hosts.CallToolResponse(ctx, hostID, protocol.ToolRequest{
 		SessionID: sessionID,
 		Workspace: workspace,
 		Tool:      tool,
@@ -640,18 +661,35 @@ func (b *Broker) callHostTool(ctx context.Context, hostID, sessionID, workspace,
 	})
 }
 
-func (b *Broker) ViewFile(ctx context.Context, userID string, p protocol.ViewFileParams) (string, error) {
-	sess, err := b.requireActiveSession(ctx, userID, p.SessionID)
+func (b *Broker) callHostTool(ctx context.Context, hostID, sessionID, workspace, tool string, params any) (string, error) {
+	resp, err := b.callHostToolResponse(ctx, hostID, sessionID, workspace, tool, params)
 	if err != nil {
 		return "", err
+	}
+	return resp.Output, nil
+}
+
+func (b *Broker) ViewFile(ctx context.Context, userID string, p protocol.ViewFileParams) (string, *protocol.Image, error) {
+	sess, err := b.requireActiveSession(ctx, userID, p.SessionID)
+	if err != nil {
+		return "", nil, err
 	}
 	switch sess.TargetKind {
 	case protocol.TargetSandbox:
 		return b.sandbox.ViewFile(ctx, sess.ContainerID, sess.Workspace, p)
 	case protocol.TargetHost:
-		return b.callHostTool(ctx, sess.Target, sess.ID, sess.Workspace, "view_file", p)
+		if p.StartLine < 0 {
+			if err := b.requireHostMinVersion(sess.Target, "0.2.0", "view_file start_line<0"); err != nil {
+				return "", nil, err
+			}
+		}
+		resp, err := b.callHostToolResponse(ctx, sess.Target, sess.ID, sess.Workspace, "view_file", p)
+		if err != nil {
+			return "", nil, err
+		}
+		return resp.Output, resp.Image, nil
 	default:
-		return "", fmt.Errorf("unsupported target kind %q", sess.TargetKind)
+		return "", nil, fmt.Errorf("unsupported target kind %q", sess.TargetKind)
 	}
 }
 
@@ -684,15 +722,85 @@ func (b *Broker) EditFile(ctx context.Context, userID string, p protocol.EditFil
 	case protocol.TargetSandbox:
 		return b.sandbox.EditFile(ctx, sess.ContainerID, sess.Workspace, p)
 	case protocol.TargetHost:
+		if len(p.Edits) > 0 {
+			if err := b.requireHostMinVersion(sess.Target, "0.2.0", "edit_file edits"); err != nil {
+				return "", err
+			}
+		}
 		return b.callHostTool(ctx, sess.Target, sess.ID, sess.Workspace, "edit_file", p)
 	default:
 		return "", fmt.Errorf("unsupported target kind %q", sess.TargetKind)
 	}
 }
 
+func (b *Broker) checkCommandApproval(ctx context.Context, userID string, sess *protocol.SessionInfo, cwd, command string) error {
+	match, hit := safety.CheckCommand(command)
+	if !hit {
+		return nil
+	}
+	if strings.TrimSpace(cwd) == "" {
+		cwd = sess.Workspace
+	}
+	key := safety.NewApprovalKey(userID, sess.ID, sess.Target, cwd, command)
+	if b.approvals.ConsumeApproved(key) {
+		return nil
+	}
+
+	rec, ch := b.approvals.Request(key, command, match)
+	b.events.Publish(userID, protocol.UIStreamEvent{
+		Type:      "approval_requested",
+		SessionID: sess.ID,
+		Payload:   rec,
+		Timestamp: time.Now().UTC(),
+	})
+	if b.hosts != nil {
+		b.hosts.PushDesktopNotify(userID, protocol.DesktopNotifyPayload{
+			SessionID: sess.ID,
+			Title:     "Command approval required",
+			Body:      fmt.Sprintf("%s: %s", match.Reason, truncateRunes(command, 120)),
+			Level:     "attention",
+		})
+	}
+
+	waitTimeout := b.approvalWaitTimeout
+	if waitTimeout <= 0 {
+		waitTimeout = defaultApprovalWaitTimeout
+	}
+	timer := time.NewTimer(waitTimeout)
+	defer timer.Stop()
+
+	select {
+	case status, ok := <-ch:
+		if !ok {
+			return fmt.Errorf("command approval expired (id=%s, reason: %s). Re-run the command to request approval again.", rec.ID, match.Reason)
+		}
+		if status == safety.StatusApproved {
+			if b.approvals.ConsumeApproved(key) {
+				return nil
+			}
+			return fmt.Errorf("command approval was already consumed or expired (id=%s)", rec.ID)
+		}
+		if status == safety.StatusDenied {
+			return errors.New("command denied by user in Tether")
+		}
+		return fmt.Errorf("command requires approval in Tether (id=%s, reason: %s). Ask the user to approve it in Tether, then re-run the identical command.", rec.ID, match.Reason)
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return fmt.Errorf("command requires approval in Tether (id=%s, reason: %s). Ask the user to approve it in Tether, then re-run the identical command.", rec.ID, match.Reason)
+	}
+}
+
 func (b *Broker) RunCommand(ctx context.Context, userID string, p protocol.RunCommandParams) (string, error) {
 	sess, err := b.requireActiveSession(ctx, userID, p.SessionID)
 	if err != nil {
+		return "", err
+	}
+	cwd := strings.TrimSpace(p.Cwd)
+	if cwd == "" {
+		cwd = sess.Workspace
+	}
+	if err := b.checkCommandApproval(ctx, userID, sess, cwd, p.Command); err != nil {
 		return "", err
 	}
 	switch sess.TargetKind {
@@ -727,10 +835,29 @@ func (b *Broker) ManageTask(ctx context.Context, userID string, p protocol.Manag
 	if err != nil {
 		return "", err
 	}
+	switch strings.ToLower(strings.TrimSpace(p.Action)) {
+	case "start":
+		cwd := strings.TrimSpace(p.Cwd)
+		if cwd == "" {
+			cwd = sess.Workspace
+		}
+		if err := b.checkCommandApproval(ctx, userID, sess, cwd, p.Command); err != nil {
+			return "", err
+		}
+	case "send_input":
+		if err := b.checkCommandApproval(ctx, userID, sess, sess.Workspace, p.Input); err != nil {
+			return "", err
+		}
+	}
 	switch sess.TargetKind {
 	case protocol.TargetSandbox:
 		return b.sandbox.ManageTask(ctx, userID, sess.ContainerID, sess.Workspace, p)
 	case protocol.TargetHost:
+		if p.WaitMs > 0 || p.IdleMs > 0 {
+			if err := b.requireHostMinVersion(sess.Target, "0.2.0", "manage_task wait_ms"); err != nil {
+				return "", err
+			}
+		}
 		return b.callHostTool(ctx, sess.Target, sess.ID, sess.Workspace, "manage_task", p)
 	default:
 		return "", fmt.Errorf("unsupported target kind %q", sess.TargetKind)
@@ -952,7 +1079,7 @@ func (b *Broker) RecordToolCall(ctx context.Context, log protocol.ToolCallLog) {
 	// Truncate stored output only if extraordinarily huge (>64 KiB) to keep SQLite snappy.
 	const maxStoredOutput = 64 * 1024
 	if len(log.Output) > maxStoredOutput {
-		log.Output = sandbox.TrimUTF8End(log.Output, maxStoredOutput) + "\n... [log truncated for UI storage]"
+		log.Output = fileops.TrimUTF8End(log.Output, maxStoredOutput) + "\n... [log truncated for UI storage]"
 	}
 	_ = b.store.RecordToolCall(ctx, log)
 	b.events.Publish(log.UserID, protocol.UIStreamEvent{
@@ -1025,4 +1152,91 @@ func truncateRunes(s string, n int) string {
 		return string(r)
 	}
 	return string(r[:n]) + "…"
+}
+
+// requireHostMinVersion verifies that an online host reports at least minVer before invoking
+// a feature introduced in that version.
+func (b *Broker) requireHostMinVersion(hostID, minVer, feature string) error {
+	if b.cfg.Standalone {
+		return nil
+	}
+	v := ""
+	if b.hosts != nil {
+		v = b.hosts.HostVersion(hostID)
+	}
+	if (v != "" && v == version.Version) || hostVersionAtLeast(v, minVer) {
+		return nil
+	}
+	if v == "" {
+		return fmt.Errorf("%s requires tether-host %s or newer (connected host did not report a version; please update tether-host)", feature, minVer)
+	}
+	return fmt.Errorf("%s requires tether-host %s or newer (connected host is %s; please update tether-host)", feature, minVer, v)
+}
+
+func hostVersionAtLeast(hostVer, minVer string) bool {
+	hv := strings.TrimSuffix(strings.TrimSpace(hostVer), "-dirty")
+	mv := strings.TrimSpace(minVer)
+	if hv == "" {
+		return false
+	}
+	if hv == "dev" || mv == "" {
+		return true
+	}
+	hMaj, hMin, hPat, hPre, ok1 := parseSemver(hv)
+	mMaj, mMin, mPat, mPre, ok2 := parseSemver(mv)
+	if !ok1 || !ok2 {
+		return false
+	}
+	if hMaj != mMaj {
+		return hMaj > mMaj
+	}
+	if hMin != mMin {
+		return hMin > mMin
+	}
+	if hPat != mPat {
+		return hPat > mPat
+	}
+	if hPre == "" {
+		return true
+	}
+	if mPre == "" {
+		return isGitDescribePostRelease(hPre)
+	}
+	return hPre >= mPre
+}
+
+func isGitDescribePostRelease(pre string) bool {
+	if idx := strings.Index(pre, "-g"); idx > 0 {
+		if n, err := strconv.Atoi(pre[:idx]); err == nil && n > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func parseSemver(raw string) (maj, min, pat int, pre string, ok bool) {
+	s := strings.TrimSpace(raw)
+	s = strings.TrimPrefix(s, "v")
+	if idx := strings.IndexByte(s, '+'); idx >= 0 {
+		s = s[:idx]
+	}
+	if idx := strings.IndexByte(s, '-'); idx >= 0 {
+		pre = s[idx+1:]
+		s = s[:idx]
+	}
+	parts := strings.Split(s, ".")
+	if len(parts) != 3 {
+		return 0, 0, 0, "", false
+	}
+	var err error
+	if maj, err = strconv.Atoi(parts[0]); err != nil || maj < 0 {
+		return 0, 0, 0, "", false
+	}
+	if min, err = strconv.Atoi(parts[1]); err != nil || min < 0 {
+		return 0, 0, 0, "", false
+	}
+	if pat, err = strconv.Atoi(parts[2]); err != nil || pat < 0 {
+		return 0, 0, 0, "", false
+	}
+	return maj, min, pat, pre, true
 }

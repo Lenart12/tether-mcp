@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -44,11 +45,19 @@ const (
 )
 
 type ctxKeyUser struct{}
+type ctxKeyMCPToken struct{}
 
 // UserFromContext extracts the authenticated user injected by Server.RequireAuth.
 func UserFromContext(ctx context.Context) (*store.User, bool) {
 	u, ok := ctx.Value(ctxKeyUser{}).(*store.User)
 	return u, ok && u != nil
+}
+
+// ViaMCPToken reports whether the request was authenticated with an MCP-audience access token
+// (i.e. by an agent rather than a human-facing UI session).
+func ViaMCPToken(ctx context.Context) bool {
+	v, _ := ctx.Value(ctxKeyMCPToken{}).(bool)
+	return v
 }
 
 // Config configures the embedded OAuth 2.1 + Google OIDC server.
@@ -59,6 +68,9 @@ type Config struct {
 	AllowedEmails        []string
 	AllowedRedirectHosts []string
 	DevAuth              bool
+	StandaloneMode       bool
+	OnLocalCode          func(code string, expiresAt time.Time)
+	OnUserLogin          func(user *store.User)
 
 	// Optional overrides for testing Google OIDC against a mock server.
 	GoogleAuthURL     string
@@ -76,6 +88,9 @@ type Server struct {
 	allowedSet         map[string]struct{}
 	allowedRedirectSet map[string]struct{}
 	dcrLimiter         *ipRateLimiter
+	localAuthLimiter   *ipRateLimiter
+	localCodeMu        sync.Mutex
+	localCodes         []localApprovalCode
 }
 
 // NewServer initializes the OAuth 2.1 server, loading or generating a persistent 512-bit HS512 signing key.
@@ -114,6 +129,10 @@ func NewServer(ctx context.Context, st *store.Store, cfg Config) (*Server, error
 		}
 	}
 
+	if cfg.StandaloneMode && (cfg.GoogleClientID != "" || cfg.GoogleClientSecret != "") && len(allowed) == 0 {
+		return nil, errors.New("auth: StandaloneMode with Google OIDC requires at least one AllowedEmails entry")
+	}
+
 	allowedRedirects := make(map[string]struct{}, len(cfg.AllowedRedirectHosts))
 	for _, h := range cfg.AllowedRedirectHosts {
 		h = strings.ToLower(strings.TrimSpace(h))
@@ -122,7 +141,7 @@ func NewServer(ctx context.Context, st *store.Store, cfg Config) (*Server, error
 		}
 	}
 
-	return &Server{
+	srv := &Server{
 		cfg:                cfg,
 		store:              st,
 		hmacKey:            hmacKey,
@@ -130,7 +149,14 @@ func NewServer(ctx context.Context, st *store.Store, cfg Config) (*Server, error
 		allowedSet:         allowed,
 		allowedRedirectSet: allowedRedirects,
 		dcrLimiter:         newIPRateLimiter(20, time.Hour),
-	}, nil
+		localAuthLimiter:   newIPRateLimiter(10, 10*time.Minute),
+	}
+	if srv.LocalAuthEnabled() {
+		if _, err := srv.EnsureLocalUser(ctx); err != nil {
+			return nil, fmt.Errorf("auth: ensure local owner user: %w", err)
+		}
+	}
+	return srv, nil
 }
 
 func loadOrGenerateHMACKey(ctx context.Context, st *store.Store) ([]byte, error) {
@@ -168,6 +194,10 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /oauth/token", s.handleToken)
 	mux.HandleFunc("GET /auth/login", s.handleUILogin)
 	mux.HandleFunc("POST /auth/logout", s.handleUILogout)
+	if s.LocalAuthEnabled() {
+		mux.HandleFunc("GET /login", s.handleUILogin)
+		mux.HandleFunc("POST /auth/local", s.handleLocalAuthSubmit)
+	}
 	mux.HandleFunc("GET /privacy", s.handlePrivacyPage)
 	mux.HandleFunc("GET /terms", s.handleTermsPage)
 	if s.cfg.DevAuth {
@@ -277,19 +307,23 @@ func (s *Server) RequireAuthOrCookie(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if authHeader := r.Header.Get("Authorization"); strings.HasPrefix(authHeader, "Bearer ") {
 			tokenStr := strings.TrimSpace(strings.TrimPrefix(authHeader, "Bearer "))
-			user, err := s.ValidateAccessToken(r.Context(), tokenStr)
-			if err != nil {
-				user, _, err = s.ValidateUISessionToken(r.Context(), tokenStr)
+			ctx := r.Context()
+			user, err := s.ValidateAccessToken(ctx, tokenStr)
+			if err == nil {
+				ctx = context.WithValue(ctx, ctxKeyMCPToken{}, true)
+			} else {
+				user, _, err = s.ValidateUISessionToken(ctx, tokenStr)
 			}
 			if err != nil {
 				writeJSON(w, http.StatusUnauthorized, map[string]any{
 					"error":            "invalid_token",
 					"dev_auth_enabled": s.cfg.DevAuth,
 					"google_oidc":      s.GoogleOIDCConfigured(),
+					"local_auth":       s.LocalAuthEnabled(),
 				})
 				return
 			}
-			ctx := context.WithValue(r.Context(), ctxKeyUser{}, user)
+			ctx = context.WithValue(ctx, ctxKeyUser{}, user)
 			next.ServeHTTP(w, r.WithContext(ctx))
 			return
 		}
@@ -300,6 +334,7 @@ func (s *Server) RequireAuthOrCookie(next http.Handler) http.Handler {
 				"error":            "unauthorized",
 				"dev_auth_enabled": s.cfg.DevAuth,
 				"google_oidc":      s.GoogleOIDCConfigured(),
+				"local_auth":       s.LocalAuthEnabled(),
 			})
 			return
 		}
@@ -316,6 +351,7 @@ func (s *Server) RequireAuthOrCookie(next http.Handler) http.Handler {
 				"error":            "invalid_token",
 				"dev_auth_enabled": s.cfg.DevAuth,
 				"google_oidc":      s.GoogleOIDCConfigured(),
+				"local_auth":       s.LocalAuthEnabled(),
 			})
 			return
 		}

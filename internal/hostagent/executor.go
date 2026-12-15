@@ -10,117 +10,25 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 
 	"github.com/google/uuid"
-	"github.com/pmezard/go-difflib/difflib"
 
+	"github.com/Lenart12/tether-mcp/internal/fileops"
+	"github.com/Lenart12/tether-mcp/internal/media"
 	"github.com/Lenart12/tether-mcp/internal/protocol"
 )
 
 const (
-	maxInlineBytes = 10 * 1024
-	defaultLines   = 300
-	ringBufCap     = 256 * 1024
-	defaultTailCap = 8192
+	ringBufCap         = 256 * 1024
+	defaultTailCap     = 8192
+	extractTimeout     = 15 * time.Second
+	tailSeekChunkBytes = 2 * 1024 * 1024
 )
-
-func trimUTF8Start(b []byte) []byte {
-	i := 0
-	for i < len(b) && !utf8.RuneStart(b[i]) {
-		i++
-	}
-	return b[i:]
-}
-
-func trimUTF8End(s string, maxBytes int) string {
-	if maxBytes >= len(s) {
-		return s
-	}
-	if maxBytes <= 0 {
-		return ""
-	}
-	i := maxBytes
-	for i > 0 && !utf8.RuneStart(s[i]) {
-		i--
-	}
-	return s[:i]
-}
-
-func trimUTF8Tail(s string, maxBytes int) string {
-	if maxBytes >= len(s) {
-		return s
-	}
-	if maxBytes <= 0 {
-		return ""
-	}
-	i := len(s) - maxBytes
-	for i < len(s) && !utf8.RuneStart(s[i]) {
-		i++
-	}
-	return s[i:]
-}
-
-type ringBuffer struct {
-	mu    sync.Mutex
-	buf   []byte
-	cap   int
-	total int64
-}
-
-func newRingBuffer(capacity int) *ringBuffer {
-	return &ringBuffer{
-		buf: make([]byte, 0, capacity),
-		cap: capacity,
-	}
-}
-
-// Total returns how many bytes were ever written, including those trimmed from the buffer.
-func (r *ringBuffer) Total() int64 {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.total
-}
-
-func (r *ringBuffer) Write(p []byte) (int, error) {
-	if len(p) == 0 {
-		return 0, nil
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.total += int64(len(p))
-	if len(p) >= r.cap {
-		r.buf = r.buf[:0]
-		r.buf = append(r.buf, p[len(p)-r.cap:]...)
-		return len(p), nil
-	}
-	overflow := len(r.buf) + len(p) - r.cap
-	if overflow > 0 {
-		copy(r.buf, r.buf[overflow:])
-		r.buf = r.buf[:len(r.buf)-overflow]
-	}
-	r.buf = append(r.buf, p...)
-	return len(p), nil
-}
-
-func (r *ringBuffer) Tail(maxBytes int) (string, int64, bool) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	trimmed := r.total > int64(len(r.buf))
-	data := r.buf
-	if maxBytes > 0 && len(data) > maxBytes {
-		data = data[len(data)-maxBytes:]
-		trimmed = true
-	}
-	if trimmed {
-		data = trimUTF8Start(data)
-	}
-	return string(data), r.total, trimmed
-}
 
 type localTask struct {
 	mu           sync.Mutex
@@ -135,8 +43,8 @@ type localTask struct {
 	promoted     bool
 	reaped       bool
 	waitErr      error
-	stdout       *ringBuffer
-	stderr       *ringBuffer
+	stdout       *fileops.RingBuffer
+	stderr       *fileops.RingBuffer
 	doneCh       chan struct{}
 }
 
@@ -162,6 +70,31 @@ func (lt *localTask) snapshot(tailBytes int) protocol.TaskInfo {
 	cp.StderrBytes = errBytes
 	cp.StdoutTrimmed = outTrim
 	cp.StderrTrimmed = errTrim
+	return cp
+}
+
+func (lt *localTask) snapshotSince(outOffset, errOffset int64) protocol.TaskInfo {
+	lt.mu.Lock()
+	cp := lt.info
+	if lt.info.ExitCode != nil {
+		v := *lt.info.ExitCode
+		cp.ExitCode = &v
+	}
+	if lt.info.EndedAt != nil {
+		v := *lt.info.EndedAt
+		cp.EndedAt = &v
+	}
+	lt.mu.Unlock()
+
+	out, outBytes, outGap := lt.stdout.Since(outOffset)
+	errOut, errBytes, errGap := lt.stderr.Since(errOffset)
+
+	cp.Stdout = out
+	cp.Stderr = errOut
+	cp.StdoutBytes = outBytes
+	cp.StderrBytes = errBytes
+	cp.StdoutTrimmed = outGap
+	cp.StderrTrimmed = errGap
 	return cp
 }
 
@@ -238,16 +171,44 @@ type TaskEventCallback func(ev protocol.HostTaskEvent)
 type Executor struct {
 	mu          sync.Mutex
 	homeDir     string
+	policy      HostPolicy
 	tasks       map[string]map[string]*localTask // sessionID -> taskID -> task
 	onTaskEvent TaskEventCallback
+	extractFunc func(ctx context.Context, path string) (string, error)
 }
 
 // NewExecutor creates a local host tool executor.
 func NewExecutor(cb TaskEventCallback) *Executor {
 	return &Executor{
+		policy: HostPolicy{
+			SecurityMode: SecurityModeFull,
+			AllowShell:   true,
+		},
 		tasks:       make(map[string]map[string]*localTask),
 		onTaskEvent: cb,
 	}
+}
+
+// SetPolicy updates the host filesystem jail and shell execution policy.
+func (e *Executor) SetPolicy(p HostPolicy) {
+	mode, err := NormalizeSecurityMode(string(p.SecurityMode))
+	if err != nil {
+		mode = SecurityModeJailed
+	}
+	p.SecurityMode = mode
+	e.mu.Lock()
+	e.policy = cloneHostPolicy(p)
+	if strings.TrimSpace(p.HomeDir) != "" {
+		e.homeDir = strings.TrimSpace(p.HomeDir)
+	}
+	e.mu.Unlock()
+}
+
+// Policy returns a copy of the active HostPolicy.
+func (e *Executor) Policy() HostPolicy {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return cloneHostPolicy(e.policy)
 }
 
 // SetHomeDir configures the home directory used for global skills & rules discovery.
@@ -355,27 +316,56 @@ func hasProjectMarkers(dir string) bool {
 	return false
 }
 
-// HandleToolRequest executes a single protocol.ToolRequest and returns JSON-serializable output or an error.
-func (e *Executor) HandleToolRequest(ctx context.Context, req protocol.ToolRequest) (string, error) {
+// HandleToolRequestResponse executes a single protocol.ToolRequest and returns a ToolResponse (including any Image) or an error.
+func (e *Executor) HandleToolRequestResponse(ctx context.Context, req protocol.ToolRequest) (protocol.ToolResponse, error) {
+	if err := rejectNullBytes(req.Workspace); err != nil {
+		return protocol.ToolResponse{}, err
+	}
+	home := e.effectiveHomeDir()
 	ws := strings.TrimSpace(req.Workspace)
 	if ws == "" {
-		if home, err := os.UserHomeDir(); err == nil {
+		if home != "" {
 			ws = home
 		} else {
 			ws = "."
 		}
 	}
-	if ws == "~" {
-		if home, err := os.UserHomeDir(); err == nil {
-			ws = home
-		}
-	} else if strings.HasPrefix(ws, "~/") {
-		if home, err := os.UserHomeDir(); err == nil {
-			ws = filepath.Join(home, strings.TrimPrefix(ws, "~/"))
-		}
+	if ws == "~" && home != "" {
+		ws = home
+	} else if strings.HasPrefix(ws, "~/") && home != "" {
+		ws = filepath.Join(home, strings.TrimPrefix(ws, "~/"))
 	}
 	ws = filepath.Clean(ws)
 
+	if req.Tool == "view_file" {
+		var p protocol.ViewFileParams
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			return protocol.ToolResponse{}, err
+		}
+		out, img, err := e.viewFileContext(ctx, ws, p)
+		if err != nil {
+			return protocol.ToolResponse{}, err
+		}
+		return protocol.ToolResponse{Output: out, Image: img}, nil
+	}
+
+	out, err := e.handleTextToolRequest(ctx, home, ws, req)
+	if err != nil {
+		return protocol.ToolResponse{}, err
+	}
+	return protocol.ToolResponse{Output: out}, nil
+}
+
+// HandleToolRequest executes a single protocol.ToolRequest and returns JSON-serializable output or an error.
+func (e *Executor) HandleToolRequest(ctx context.Context, req protocol.ToolRequest) (string, error) {
+	resp, err := e.HandleToolRequestResponse(ctx, req)
+	if err != nil {
+		return "", err
+	}
+	return resp.Output, nil
+}
+
+func (e *Executor) handleTextToolRequest(ctx context.Context, home, ws string, req protocol.ToolRequest) (string, error) {
 	switch req.Tool {
 	case "snapshot":
 		info, err := os.Stat(ws)
@@ -385,19 +375,15 @@ func (e *Executor) HandleToolRequest(ctx context.Context, req protocol.ToolReque
 		if !info.IsDir() {
 			return "", fmt.Errorf("workspace %q is not a directory", ws)
 		}
+		if err := e.checkJailedWorkspace(ws); err != nil {
+			return "", err
+		}
 		snap := e.buildSnapshot(ctx, ws)
 		raw, err := json.Marshal(snap)
 		if err != nil {
 			return "", err
 		}
 		return string(raw), nil
-
-	case "view_file":
-		var p protocol.ViewFileParams
-		if err := json.Unmarshal(req.Params, &p); err != nil {
-			return "", err
-		}
-		return e.viewFile(ws, p)
 
 	case "create_file":
 		var p protocol.CreateFileParams
@@ -429,11 +415,14 @@ func (e *Executor) HandleToolRequest(ctx context.Context, req protocol.ToolReque
 		if err := json.Unmarshal(req.Params, &p); err != nil {
 			return "", err
 		}
+		if err := e.checkJailedWorkspace(ws); err != nil {
+			return "", err
+		}
 		out, err := e.readSkill(ws, p.Name)
 		if err != nil {
 			return "", err
 		}
-		return spillIfLarge(out, "skill-"+p.Name), nil
+		return e.spillIfLarge(out, "skill-"+p.Name), nil
 
 	case "manage_task":
 		var p protocol.ManageTaskParams
@@ -459,7 +448,28 @@ func (e *Executor) HandleToolRequest(ctx context.Context, req protocol.ToolReque
 		if err := json.Unmarshal(req.Params, &p); err != nil {
 			return "", err
 		}
-		info, err := CreateAntigravityProject(e.homeDir, ws, p.Name, p.Path)
+		targetPath, err := resolveWorkspaceTargetPath(home, ws, p.Name, p.Path)
+		if err != nil {
+			return "", err
+		}
+		ruleRoot, rel, err := e.validateWriteTarget(targetPath)
+		if err != nil {
+			return "", err
+		}
+		if ruleRoot != "" {
+			root, oErr := os.OpenRoot(ruleRoot)
+			if oErr != nil {
+				return "", oErr
+			}
+			if rel != "." && rel != "" {
+				if mErr := root.MkdirAll(rel, 0o755); mErr != nil {
+					_ = root.Close()
+					return "", mErr
+				}
+			}
+			_ = root.Close()
+		}
+		info, err := CreateAntigravityProject(home, ws, p.Name, p.Path)
 		if err != nil {
 			return "", err
 		}
@@ -476,7 +486,20 @@ func (e *Executor) HandleToolRequest(ctx context.Context, req protocol.ToolReque
 		if err := json.Unmarshal(req.Params, &p); err != nil {
 			return "", err
 		}
-		if err := RemoveAntigravityProject(e.homeDir, p.Path); err != nil {
+		if err := rejectNullBytes(p.Path); err != nil {
+			return "", err
+		}
+		targetPath := expandHomePath(p.Path, home)
+		if targetPath == "" {
+			return "", errors.New("project path is required")
+		}
+		if abs, aErr := filepath.Abs(targetPath); aErr == nil {
+			targetPath = filepath.Clean(abs)
+		}
+		if _, _, err := e.validateWriteTarget(targetPath); err != nil {
+			return "", err
+		}
+		if err := RemoveAntigravityProject(home, p.Path); err != nil {
 			return "", err
 		}
 		return `{"ok":true}`, nil
@@ -486,108 +509,462 @@ func (e *Executor) HandleToolRequest(ctx context.Context, req protocol.ToolReque
 	}
 }
 
-func resolveHostPath(ws, target string) string {
+func (e *Executor) resolveHostPath(ws, target string) (string, error) {
+	if err := rejectNullBytes(target); err != nil {
+		return "", err
+	}
 	target = strings.TrimSpace(target)
 	if target == "" || target == "." {
-		return ws
+		return ws, nil
 	}
-	if target == "~" {
-		if home, err := os.UserHomeDir(); err == nil {
-			return filepath.Clean(home)
-		}
+	home := e.effectiveHomeDir()
+	if target == "~" && home != "" {
+		return filepath.Clean(home), nil
 	}
-	if strings.HasPrefix(target, "~/") {
-		if home, err := os.UserHomeDir(); err == nil {
-			return filepath.Clean(filepath.Join(home, strings.TrimPrefix(target, "~/")))
-		}
+	if strings.HasPrefix(target, "~/") && home != "" {
+		return filepath.Clean(filepath.Join(home, strings.TrimPrefix(target, "~/"))), nil
 	}
 	if filepath.IsAbs(target) {
-		return filepath.Clean(target)
+		return filepath.Clean(target), nil
 	}
-	return filepath.Clean(filepath.Join(ws, target))
+	return filepath.Clean(filepath.Join(ws, target)), nil
 }
 
-func sanitizeSpillPrefix(prefix string) string {
-	safe := strings.Map(func(r rune) rune {
-		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
-			return r
-		}
-		return '_'
-	}, prefix)
-	if safe == "" {
-		return "out"
+func (e *Executor) validateWriteTarget(full string) (string, string, error) {
+	if err := e.checkDeniedPath(full); err != nil {
+		return "", "", err
 	}
-	return safe
+	policy := e.Policy()
+	if !policy.AllowShell && isGitProtectedWritePath(full) {
+		return "", "", fmt.Errorf("permission denied: writing to git metadata is blocked when shell execution is disabled (%s)", full)
+	}
+	if policy.SecurityMode != SecurityModeJailed {
+		return "", "", nil
+	}
+	home := e.effectiveHomeDir()
+	if err := checkSensitiveWritePath(full, home); err != nil {
+		return "", "", err
+	}
+	return matchJailedRule(full, true, policy, home)
 }
 
-func spillIfLarge(text, prefix string) string {
-	if len(text) <= maxInlineBytes {
+func hostSpillDir(home string) string {
+	if cacheDir, err := os.UserCacheDir(); err == nil && strings.TrimSpace(cacheDir) != "" {
+		return filepath.Join(cacheDir, "tether-host", "spill")
+	}
+	if strings.TrimSpace(home) == "" {
+		home, _ = os.UserHomeDir()
+	}
+	if strings.TrimSpace(home) != "" {
+		return filepath.Join(home, ".cache", "tether-host", "spill")
+	}
+	return filepath.Join(os.TempDir(), "tether-host", "spill")
+}
+
+func (e *Executor) spillIfLarge(text, prefix string) string {
+	if len(text) <= fileops.MaxInlineBytes {
 		return text
 	}
-	spillDir := filepath.Join(os.TempDir(), "tether-spill")
+	spillDir := hostSpillDir(e.effectiveHomeDir())
 	_ = os.MkdirAll(spillDir, 0o700)
-	name := fmt.Sprintf("%s-%s.txt", sanitizeSpillPrefix(prefix), strings.ReplaceAll(uuid.NewString(), "-", "")[:10])
+	name := fmt.Sprintf("%s-%s.txt", fileops.SanitizeSpillPrefix(prefix), strings.ReplaceAll(uuid.NewString(), "-", "")[:10])
 	full := filepath.Join(spillDir, name)
-	head := trimUTF8End(text, maxInlineBytes/2)
-	tail := trimUTF8Tail(text, maxInlineBytes/4)
 	if err := os.WriteFile(full, []byte(text), 0o600); err != nil {
-		return fmt.Sprintf("%s\n\n... [TRUNCATED: %d bytes total; spill write failed] ...\n\n%s", head, len(text), tail)
+		return fileops.FormatSpilledOutput(text, "")
 	}
-	return fmt.Sprintf("%s\n\n... [TRUNCATED: %d bytes total; full output saved to %s — use view_file to inspect] ...\n\n%s", head, len(text), full, tail)
+	return fileops.FormatSpilledOutput(text, full)
 }
 
-func (e *Executor) viewFile(ws string, p protocol.ViewFileParams) (string, error) {
-	full := resolveHostPath(ws, p.Path)
-	data, err := os.ReadFile(full)
+func evalSymlinksBestEffort(p string) string {
+	clean := filepath.Clean(p)
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil {
+		return filepath.Clean(resolved)
+	}
+	var tail []string
+	cur := clean
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return clean
+		}
+		tail = append([]string{filepath.Base(cur)}, tail...)
+		cur = parent
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := append([]string{resolved}, tail...)
+			return filepath.Clean(filepath.Join(parts...))
+		}
+	}
+}
+
+func isWithinDir(candidate, dir string) bool {
+	rel, err := relPath(dir, candidate)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
+// relPath is filepath.Rel, case-folded on the usually case-insensitive macOS and Windows filesystems.
+func relPath(base, target string) (string, error) {
+	if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
+		base, target = strings.ToLower(base), strings.ToLower(target)
+	}
+	return filepath.Rel(base, target)
+}
+
+func (e *Executor) deniedConfigDirs() []string {
+	var dirs []string
+	add := func(d string) {
+		d = strings.TrimSpace(d)
+		if d == "" || d == "." {
+			return
+		}
+		clean := filepath.Clean(d)
+		dirs = append(dirs, clean)
+		if resolved := evalSymlinksBestEffort(clean); resolved != clean {
+			dirs = append(dirs, resolved)
+		}
+	}
+	add(DefaultConfigDir())
+	if home := e.effectiveHomeDir(); home != "" {
+		add(filepath.Join(home, ".config", "tether-host"))
+		add(filepath.Join(home, ".config", "tether-host-dev"))
+	}
+	return dirs
+}
+
+func (e *Executor) checkDeniedPath(full string) error {
+	clean := filepath.Clean(full)
+	resolved := evalSymlinksBestEffort(clean)
+	for _, dir := range e.deniedConfigDirs() {
+		if isWithinDir(clean, dir) || isWithinDir(resolved, dir) {
+			return fmt.Errorf("permission denied: access to tether-host config directory is not allowed (%s)", full)
+		}
+	}
+	return nil
+}
+
+func readFileBounded(full string, maxBytes int64) ([]byte, error) {
+	f, err := os.Open(full)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if info.IsDir() {
+		return nil, fmt.Errorf("not a file (is a directory): %s", full)
+	}
+	if info.Size() > maxBytes {
+		return nil, fmt.Errorf("read %s: file exceeds maximum readable size (%d bytes)", full, maxBytes)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("read %s: file exceeds maximum readable size (%d bytes)", full, maxBytes)
+	}
+	return data, nil
+}
+
+func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".tether-write-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := tmp.Chmod(mode); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+func (e *Executor) extractDocument(ctx context.Context, full string) (string, error) {
+	e.mu.Lock()
+	fn := e.extractFunc
+	e.mu.Unlock()
+	if fn != nil {
+		subCtx, cancel := context.WithTimeout(ctx, extractTimeout)
+		defer cancel()
+		return fn(subCtx, full)
+	}
+	return extractDocumentSubprocess(ctx, full)
+}
+
+func extractDocumentSubprocess(ctx context.Context, path string) (string, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return "", fmt.Errorf("locate host binary for document extraction: %w", err)
+	}
+	subCtx, cancel := context.WithTimeout(ctx, extractTimeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(subCtx, exe, "__extract", path)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg != "" {
+			return "", fmt.Errorf("extract %s: %s", path, msg)
+		}
+		return "", fmt.Errorf("extract %s: %w", path, err)
+	}
+	return stdout.String(), nil
+}
+
+func readTailView(f *os.File, displayPath string, startLine, endLine int) (string, error) {
+	info, err := f.Stat()
 	if err != nil {
 		return "", err
 	}
-	lines := []string{}
-	if len(data) > 0 {
-		norm := strings.TrimSuffix(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n")
-		lines = strings.Split(norm, "\n")
+	if info.IsDir() {
+		return "", fmt.Errorf("not a file (is a directory): %s", displayPath)
 	}
-	total := len(lines)
-	if total == 0 {
-		return fmt.Sprintf("File: %s (empty file, 0 lines)", full), nil
+	n := -startLine
+	size := info.Size()
+
+	if size <= fileops.MaxReadBytes {
+		lines, total, rErr := fileops.ReadTailLines(io.LimitReader(f, fileops.MaxReadBytes), n)
+		if rErr != nil {
+			return "", rErr
+		}
+		if total == 0 {
+			return fmt.Sprintf("File: %s (empty file, 0 lines)", displayPath), nil
+		}
+		start := total - len(lines) + 1
+		end := total
+		if endLine > 0 && endLine < total {
+			end = endLine
+			if end < start {
+				end = start
+			}
+		}
+		var b strings.Builder
+		fmt.Fprintf(&b, "File: %s (lines %d-%d of %d)", displayPath, start, end, total)
+		if end < total {
+			fmt.Fprintf(&b, " [more lines available; pass start_line=%d]", end+1)
+		}
+		for i := start; i <= end; i++ {
+			fmt.Fprintf(&b, "\n%4d | %s", i, lines[i-start])
+		}
+		return b.String(), nil
 	}
-	start := p.StartLine
-	if start < 1 {
-		start = 1
+
+	offset := size - tailSeekChunkBytes
+	if offset < 0 {
+		offset = 0
 	}
-	if start > total {
-		return fmt.Sprintf("File: %s (requested start_line=%d exceeds %d total lines)", full, start, total), nil
+	if _, err := f.Seek(offset, io.SeekStart); err != nil {
+		return "", err
 	}
-	end := p.EndLine
-	if end <= 0 {
-		end = min(total, start+defaultLines-1)
-	} else if end > total {
-		end = total
+	chunk, err := io.ReadAll(io.LimitReader(f, tailSeekChunkBytes*2))
+	if err != nil {
+		return "", err
 	}
-	if end < start {
-		end = start
+	if offset > 0 {
+		if idx := bytes.IndexByte(chunk, '\n'); idx >= 0 {
+			chunk = chunk[idx+1:]
+		} else {
+			chunk = fileops.TrimUTF8Start(chunk)
+		}
+	}
+	lines, _, err := fileops.ReadTailLines(bytes.NewReader(chunk), n)
+	if err != nil {
+		return "", err
+	}
+	if len(lines) == 0 {
+		return fmt.Sprintf("File: %s (0 complete lines in final 2 MiB tail chunk of %d-byte file)", displayPath, size), nil
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "File: %s (lines %d-%d of %d)", full, start, end, total)
-	if end < total {
-		fmt.Fprintf(&b, " [more lines available; pass start_line=%d]", end+1)
+	fmt.Fprintf(&b, "File: %s (last %d lines; scanned final 2 MiB tail chunk of %d-byte file)", displayPath, len(lines), size)
+	for _, line := range lines {
+		fmt.Fprintf(&b, "\n     | %s", line)
 	}
-	for i := start; i <= end; i++ {
-		fmt.Fprintf(&b, "\n%4d | %s", i, lines[i-1])
+	return b.String(), nil
+}
+
+func (e *Executor) viewFile(ws string, p protocol.ViewFileParams) (string, error) {
+	out, _, err := e.viewFileContext(context.Background(), ws, p)
+	return out, err
+}
+
+func (e *Executor) viewFileContext(ctx context.Context, ws string, p protocol.ViewFileParams) (string, *protocol.Image, error) {
+	full, err := e.resolveHostPath(ws, p.Path)
+	if err != nil {
+		return "", nil, err
 	}
-	return spillIfLarge(b.String(), "view"), nil
+	if err := e.checkDeniedPath(full); err != nil {
+		return "", nil, err
+	}
+	policy := e.Policy()
+
+	if media.DocumentKind(full) != "" {
+		if policy.SecurityMode == SecurityModeJailed {
+			ruleRoot, rel, mErr := matchJailedRule(full, false, policy, e.effectiveHomeDir())
+			if mErr != nil {
+				return "", nil, mErr
+			}
+			root, oErr := os.OpenRoot(ruleRoot)
+			if oErr != nil {
+				return "", nil, oErr
+			}
+			f, fErr := root.Open(rel)
+			if fErr != nil {
+				_ = root.Close()
+				return "", nil, fErr
+			}
+			info, sErr := f.Stat()
+			_ = f.Close()
+			_ = root.Close()
+			if sErr != nil {
+				return "", nil, sErr
+			}
+			if info.IsDir() {
+				return "", nil, fmt.Errorf("not a file (is a directory): %s", full)
+			}
+		} else {
+			info, sErr := os.Stat(full)
+			if sErr != nil {
+				return "", nil, sErr
+			}
+			if info.IsDir() {
+				return "", nil, fmt.Errorf("not a file (is a directory): %s", full)
+			}
+		}
+		text, exErr := e.extractDocument(ctx, full)
+		if exErr != nil {
+			return "", nil, exErr
+		}
+		return e.spillIfLarge(fileops.FormatViewLines(full, text, p.StartLine, p.EndLine), "view"), nil, nil
+	}
+
+	if p.StartLine < 0 {
+		var out string
+		if policy.SecurityMode == SecurityModeJailed {
+			ruleRoot, rel, mErr := matchJailedRule(full, false, policy, e.effectiveHomeDir())
+			if mErr != nil {
+				return "", nil, mErr
+			}
+			root, oErr := os.OpenRoot(ruleRoot)
+			if oErr != nil {
+				return "", nil, oErr
+			}
+			defer root.Close()
+			f, fErr := root.Open(rel)
+			if fErr != nil {
+				return "", nil, fErr
+			}
+			defer f.Close()
+			out, err = readTailView(f, full, p.StartLine, p.EndLine)
+		} else {
+			f, fErr := os.Open(full)
+			if fErr != nil {
+				return "", nil, fErr
+			}
+			defer f.Close()
+			out, err = readTailView(f, full, p.StartLine, p.EndLine)
+		}
+		if err != nil {
+			return "", nil, err
+		}
+		return e.spillIfLarge(out, "view"), nil, nil
+	}
+
+	var data []byte
+	if policy.SecurityMode == SecurityModeJailed {
+		ruleRoot, rel, mErr := matchJailedRule(full, false, policy, e.effectiveHomeDir())
+		if mErr != nil {
+			return "", nil, mErr
+		}
+		root, oErr := os.OpenRoot(ruleRoot)
+		if oErr != nil {
+			return "", nil, oErr
+		}
+		defer root.Close()
+		data, err = readFileBoundedInRoot(root, rel, full, fileops.MaxReadBytes)
+	} else {
+		data, err = readFileBounded(full, fileops.MaxReadBytes)
+	}
+	if err != nil {
+		return "", nil, err
+	}
+	if mimeType, w, h, ok := media.DetectImage(data); ok {
+		if len(data) > media.MaxImageBytes {
+			return "", nil, fmt.Errorf("image %s (%s, %s) exceeds the 2 MiB inline limit; resize or compress it via run_command before viewing", full, mimeType, media.FormatByteSize(int64(len(data))))
+		}
+		size := int64(len(data))
+		caption := media.FormatImageCaption(full, mimeType, w, h, size)
+		return caption, &protocol.Image{
+			Data:     data,
+			MimeType: mimeType,
+			Width:    w,
+			Height:   h,
+			Size:     size,
+		}, nil
+	}
+	return e.spillIfLarge(fileops.FormatViewLines(full, string(data), p.StartLine, p.EndLine), "view"), nil, nil
 }
 
 func (e *Executor) createFile(ws string, p protocol.CreateFileParams) (string, error) {
-	full := resolveHostPath(ws, p.Path)
-	if _, err := os.Stat(full); err == nil && !p.Overwrite {
-		return "", fmt.Errorf("file %s already exists (pass overwrite=true to replace)", full)
-	}
-	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+	full, err := e.resolveHostPath(ws, p.Path)
+	if err != nil {
 		return "", err
 	}
-	if err := os.WriteFile(full, []byte(p.Content), 0o644); err != nil {
+	ruleRoot, rel, err := e.validateWriteTarget(full)
+	if err != nil {
 		return "", err
+	}
+	if ruleRoot != "" {
+		root, oErr := os.OpenRoot(ruleRoot)
+		if oErr != nil {
+			return "", oErr
+		}
+		defer root.Close()
+		if _, sErr := root.Stat(rel); sErr == nil && !p.Overwrite {
+			return "", fmt.Errorf("file %s already exists (pass overwrite=true to replace)", full)
+		} else if sErr != nil && !errors.Is(sErr, os.ErrNotExist) {
+			return "", sErr
+		}
+		if err := writeFileAtomicInRoot(root, rel, []byte(p.Content), 0o644); err != nil {
+			return "", err
+		}
+	} else {
+		if _, err := os.Stat(full); err == nil && !p.Overwrite {
+			return "", fmt.Errorf("file %s already exists (pass overwrite=true to replace)", full)
+		}
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			return "", err
+		}
+		if err := writeFileAtomic(full, []byte(p.Content), 0o644); err != nil {
+			return "", err
+		}
 	}
 	lineCount := 0
 	if p.Content != "" {
@@ -597,47 +974,58 @@ func (e *Executor) createFile(ws string, p protocol.CreateFileParams) (string, e
 }
 
 func (e *Executor) editFile(ws string, p protocol.EditFileParams) (string, error) {
-	if p.OldText == "" {
-		return "", errors.New("old_text must not be empty")
+	hunks, err := fileops.NormalizeEditHunks(p.OldText, p.NewText, p.ReplaceAll, p.Edits)
+	if err != nil {
+		return "", err
 	}
-	full := resolveHostPath(ws, p.Path)
+	full, err := e.resolveHostPath(ws, p.Path)
+	if err != nil {
+		return "", err
+	}
+	ruleRoot, rel, err := e.validateWriteTarget(full)
+	if err != nil {
+		return "", err
+	}
 	mode := os.FileMode(0o644)
-	if info, sErr := os.Stat(full); sErr == nil && info.Mode().Perm() != 0 {
-		mode = info.Mode().Perm()
+	var raw []byte
+	var root *os.Root
+	if ruleRoot != "" {
+		root, err = os.OpenRoot(ruleRoot)
+		if err != nil {
+			return "", err
+		}
+		defer root.Close()
+		if info, sErr := root.Stat(rel); sErr == nil && info.Mode().Perm() != 0 {
+			mode = info.Mode().Perm()
+		}
+		raw, err = readFileBoundedInRoot(root, rel, full, fileops.MaxReadBytes)
+	} else {
+		if info, sErr := os.Stat(full); sErr == nil && info.Mode().Perm() != 0 {
+			mode = info.Mode().Perm()
+		}
+		raw, err = readFileBounded(full, fileops.MaxReadBytes)
 	}
-	raw, err := os.ReadFile(full)
 	if err != nil {
 		return "", err
 	}
 	orig := string(raw)
-	count := strings.Count(orig, p.OldText)
-	if count == 0 {
-		return "", fmt.Errorf("old_text not found in %s", full)
-	}
-	if count > 1 && !p.ReplaceAll {
-		return "", fmt.Errorf("old_text matches %d locations in %s (set replace_all=true to replace all)", count, full)
-	}
-	var updated string
-	if p.ReplaceAll {
-		updated = strings.ReplaceAll(orig, p.OldText, p.NewText)
-	} else {
-		updated = strings.Replace(orig, p.OldText, p.NewText, 1)
-	}
-	if err := os.WriteFile(full, []byte(updated), mode); err != nil {
+	updated, diffStr, totalReplaced, err := fileops.ApplyEdits(full, orig, hunks)
+	if err != nil {
 		return "", err
 	}
-	ud := difflib.UnifiedDiff{
-		A:        difflib.SplitLines(orig),
-		B:        difflib.SplitLines(updated),
-		FromFile: "a/" + filepath.Base(full),
-		ToFile:   "b/" + filepath.Base(full),
-		Context:  2,
+	if root != nil {
+		if err := writeFileAtomicInRoot(root, rel, []byte(updated), mode); err != nil {
+			return "", err
+		}
+	} else {
+		if err := writeFileAtomic(full, []byte(updated), mode); err != nil {
+			return "", err
+		}
 	}
-	diffStr, _ := difflib.GetUnifiedDiffString(ud)
 	if diffStr == "" {
 		diffStr = "(no textual diff)"
 	}
-	return spillIfLarge(fmt.Sprintf("Updated %s (%d replacement(s)).\n%s", full, count, diffStr), "diff"), nil
+	return e.spillIfLarge(fmt.Sprintf("Updated %s (%d replacement(s)).\n%s", full, totalReplaced, diffStr), "diff"), nil
 }
 
 func newShellCommand(ctx context.Context, dir, command string) *exec.Cmd {
@@ -656,17 +1044,25 @@ func newShellCommand(ctx context.Context, dir, command string) *exec.Cmd {
 		cmd = exec.Command(shell, "-c", command)
 	}
 	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "PYTHONUNBUFFERED=1")
 	setProcessGroup(cmd)
 	return cmd
 }
 
 func (e *Executor) runCommand(ctx context.Context, sessionID, ws string, p protocol.RunCommandParams) (string, error) {
+	if !e.Policy().AllowShell {
+		return "", errShellDisabled
+	}
 	if strings.TrimSpace(p.Command) == "" {
 		return "", errors.New("command is required")
 	}
 	cwd := ws
 	if strings.TrimSpace(p.Cwd) != "" {
-		cwd = resolveHostPath(ws, p.Cwd)
+		var err error
+		cwd, err = e.resolveHostPath(ws, p.Cwd)
+		if err != nil {
+			return "", err
+		}
 	}
 	waitDur := protocol.ClampRunCommandWait(p.Timeout)
 
@@ -680,7 +1076,7 @@ func (e *Executor) runCommand(ctx context.Context, sessionID, ws string, p proto
 
 	select {
 	case <-lt.doneCh:
-		return formatCompletedHostCommand(cwd, lt), nil
+		return e.formatCompletedHostCommand(cwd, lt), nil
 
 	case <-ctx.Done():
 		lt.stopProcess(true)
@@ -693,7 +1089,7 @@ func (e *Executor) runCommand(ctx context.Context, sessionID, ws string, p proto
 			lt.mu.Unlock()
 			lt.eventMu.Unlock()
 			<-lt.doneCh
-			return formatCompletedHostCommand(cwd, lt), nil
+			return e.formatCompletedHostCommand(cwd, lt), nil
 		}
 		lt.promoted = true
 		lt.mu.Unlock()
@@ -713,11 +1109,11 @@ func (e *Executor) runCommand(ctx context.Context, sessionID, ws string, p proto
 		})
 		lt.eventMu.Unlock()
 
-		return spillIfLarge(protocol.FormatPromotedCommand(snap, waitDur), "cmd"), nil
+		return e.spillIfLarge(protocol.FormatPromotedCommand(snap, waitDur), "cmd"), nil
 	}
 }
 
-func formatCompletedHostCommand(cwd string, lt *localTask) string {
+func (e *Executor) formatCompletedHostCommand(cwd string, lt *localTask) string {
 	lt.mu.Lock()
 	exitCode := 0
 	if lt.info.ExitCode != nil {
@@ -751,7 +1147,7 @@ func formatCompletedHostCommand(cwd string, lt *localTask) string {
 			b.WriteString(nonExitErr.Error())
 		}
 	}
-	return spillIfLarge(b.String(), "cmd")
+	return e.spillIfLarge(b.String(), "cmd")
 }
 
 type hostSkill struct {
@@ -884,6 +1280,15 @@ func (e *Executor) readSkill(ws, name string) (string, error) {
 
 const maxRuleDocBytes = 256 * 1024
 
+func (e *Executor) checkJailedWorkspace(ws string) error {
+	policy := e.Policy()
+	if policy.SecurityMode != SecurityModeJailed {
+		return nil
+	}
+	_, _, err := matchJailedRule(ws, false, policy, e.effectiveHomeDir())
+	return err
+}
+
 func (e *Executor) buildSnapshot(ctx context.Context, ws string) protocol.WorkspaceSnapshot {
 	snap := protocol.WorkspaceSnapshot{
 		Workspace:      ws,
@@ -903,11 +1308,13 @@ func (e *Executor) buildSnapshot(ctx context.Context, ws string) protocol.Worksp
 		}
 	}
 
-	// Run git commands directly without requiring ws/.git so repository subdirectories work too.
-	if out, _, code, gErr := runQuickCmd(ctx, ws, "git rev-parse --abbrev-ref HEAD 2>/dev/null"); gErr == nil && code == 0 {
-		snap.GitBranch = strings.TrimSpace(out)
-		if stOut, _, sCode, sErr := runQuickCmd(ctx, ws, "git status --short 2>/dev/null | head -n 50"); sErr == nil && sCode == 0 {
-			snap.GitStatus = strings.TrimSpace(stOut)
+	// Git honors repo config such as core.fsmonitor, so it counts as shell execution.
+	if e.Policy().AllowShell {
+		if out, _, code, gErr := runQuickCmd(ctx, ws, "git rev-parse --abbrev-ref HEAD 2>/dev/null"); gErr == nil && code == 0 {
+			snap.GitBranch = strings.TrimSpace(out)
+			if stOut, _, sCode, sErr := runQuickCmd(ctx, ws, "git status --short 2>/dev/null | head -n 50"); sErr == nil && sCode == 0 {
+				snap.GitStatus = strings.TrimSpace(stOut)
+			}
 		}
 	}
 
@@ -985,8 +1392,8 @@ var taskStreamInterval = time.Second
 
 // streamTaskOutput emits task_updated at most once per taskStreamInterval while a promoted
 // task is running and its output has grown, so the UI can show live output.
-func (e *Executor) streamTaskOutput(sessionID string, lt *localTask) {
-	ticker := time.NewTicker(taskStreamInterval)
+func (e *Executor) streamTaskOutput(sessionID string, lt *localTask, interval time.Duration) {
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	var lastBytes int64
 	for {
@@ -1049,8 +1456,8 @@ func (e *Executor) startLocalTask(sessionID, cwd, command string, promoted bool,
 	if err != nil {
 		return nil, protocol.TaskInfo{}, err
 	}
-	stdoutRing := newRingBuffer(ringBufCap)
-	stderrRing := newRingBuffer(ringBufCap)
+	stdoutRing := fileops.NewRingBuffer(ringBufCap)
+	stderrRing := fileops.NewRingBuffer(ringBufCap)
 	cmd.Stdout = stdoutRing
 	cmd.Stderr = stderrRing
 
@@ -1094,7 +1501,7 @@ func (e *Executor) startLocalTask(sessionID, cwd, command string, promoted bool,
 		})
 	}
 
-	go e.streamTaskOutput(sessionID, lt)
+	go e.streamTaskOutput(sessionID, lt, taskStreamInterval)
 	go func() {
 		defer close(lt.doneCh)
 		waitErr := cmd.Wait()
@@ -1146,7 +1553,45 @@ func (e *Executor) startLocalTask(sessionID, cwd, command string, promoted bool,
 	return lt, startSnap, nil
 }
 
+func waitForLocalTaskOutput(ctx context.Context, lt *localTask, startTotal int64, wait, idle time.Duration) {
+	select {
+	case <-lt.doneCh:
+		return
+	default:
+	}
+
+	deadline := time.NewTimer(wait)
+	defer deadline.Stop()
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
+
+	lastTotal := startTotal
+	var lastChange time.Time
+
+	for {
+		select {
+		case <-lt.doneCh:
+			return
+		case <-deadline.C:
+			return
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			cur := lt.stdout.Total() + lt.stderr.Total()
+			if cur != lastTotal {
+				lastTotal = cur
+				lastChange = time.Now()
+			} else if !lastChange.IsZero() && time.Since(lastChange) >= idle {
+				return
+			}
+		}
+	}
+}
+
 func (e *Executor) manageTask(ctx context.Context, sessionID, ws string, p protocol.ManageTaskParams) (string, error) {
+	if !e.Policy().AllowShell {
+		return "", errShellDisabled
+	}
 	tailCap := p.TailBytes
 	if tailCap <= 0 {
 		tailCap = defaultTailCap
@@ -1162,7 +1607,11 @@ func (e *Executor) manageTask(ctx context.Context, sessionID, ws string, p proto
 		}
 		cwd := ws
 		if strings.TrimSpace(p.Cwd) != "" {
-			cwd = resolveHostPath(ws, p.Cwd)
+			var err error
+			cwd, err = e.resolveHostPath(ws, p.Cwd)
+			if err != nil {
+				return "", err
+			}
 		}
 		_, startSnap, err := e.startLocalTask(sessionID, cwd, p.Command, true, tailCap)
 		if err != nil {
@@ -1177,17 +1626,38 @@ func (e *Executor) manageTask(ctx context.Context, sessionID, ws string, p proto
 		if err != nil {
 			return "", err
 		}
+		if p.WaitMs > 0 {
+			outOffset := lt.stdout.Total()
+			errOffset := lt.stderr.Total()
+			wait, idle := protocol.ClampTaskWait(p.WaitMs, p.IdleMs)
+			waitForLocalTaskOutput(ctx, lt, outOffset+errOffset, wait, idle)
+			snap := lt.snapshotSince(outOffset, errOffset)
+			raw, _ := json.MarshalIndent(snap, "", "  ")
+			return e.spillIfLarge(string(raw), "task-"+lt.info.ID), nil
+		}
 		snap := lt.snapshot(tailCap)
 		raw, _ := json.MarshalIndent(snap, "", "  ")
-		return spillIfLarge(string(raw), "task-"+lt.info.ID), nil
+		return e.spillIfLarge(string(raw), "task-"+lt.info.ID), nil
 
 	case "send_input":
 		lt, err := e.findTask(sessionID, p.TaskID)
 		if err != nil {
 			return "", err
 		}
+		var outOffset, errOffset int64
+		if p.WaitMs > 0 {
+			outOffset = lt.stdout.Total()
+			errOffset = lt.stderr.Total()
+		}
 		if err := lt.writeStdin(p.Input); err != nil {
 			return "", err
+		}
+		if p.WaitMs > 0 {
+			wait, idle := protocol.ClampTaskWait(p.WaitMs, p.IdleMs)
+			waitForLocalTaskOutput(ctx, lt, outOffset+errOffset, wait, idle)
+			snap := lt.snapshotSince(outOffset, errOffset)
+			raw, _ := json.MarshalIndent(snap, "", "  ")
+			return e.spillIfLarge(string(raw), "task-"+lt.info.ID), nil
 		}
 		return fmt.Sprintf(`{"ok":true,"task_id":%q,"bytes":%d}`, p.TaskID, len(p.Input)), nil
 
@@ -1208,10 +1678,9 @@ func (e *Executor) manageTask(ctx context.Context, sessionID, ws string, p proto
 			"count":      len(tasks),
 			"tasks":      tasks,
 		}, "", "  ")
-		return spillIfLarge(string(raw), "tasks"), nil
+		return e.spillIfLarge(string(raw), "tasks"), nil
 
 	default:
-		_ = ctx
 		return "", fmt.Errorf("unknown manage_task action %q", p.Action)
 	}
 }

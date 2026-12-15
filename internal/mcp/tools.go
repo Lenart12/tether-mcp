@@ -34,7 +34,7 @@ func (h *Handler) executeTool(ctx context.Context, user *store.User, name string
 					"targets": targetErr.Targets,
 				}, "", "  ")
 				return &callToolResult{
-					Content: []textContent{{Type: "text", Text: string(payload)}},
+					Content: []toolContent{{Type: "text", Text: string(payload)}},
 					IsError: true,
 				}, "", nil
 			}
@@ -50,9 +50,12 @@ func (h *Handler) executeTool(ctx context.Context, user *store.User, name string
 		if err := json.Unmarshal(args, &in); err != nil {
 			return toolError("invalid arguments for view_file: " + err.Error()), in.SessionID, nil
 		}
-		out, err := h.broker.ViewFile(ctx, user.ID, in)
+		out, img, err := h.broker.ViewFile(ctx, user.ID, in)
 		if err != nil {
 			return toolError(err.Error()), in.SessionID, nil
+		}
+		if img != nil {
+			return toolImage(out, img), in.SessionID, nil
 		}
 		return toolText(out), in.SessionID, nil
 
@@ -195,14 +198,14 @@ func registeredTools() []toolDef {
 		},
 		{
 			Name:        "view_file",
-			Description: "Read a UTF-8 text file with 1-based line numbers, optional line slicing, and 10 KiB spill-to-disk.",
+			Description: "Read a UTF-8 text file (with 1-based line numbers, optional line slicing, negative start_line tailing, and 10 KiB spill-to-disk), an image (PNG, JPEG, GIF, WebP up to 2 MiB, returned natively), or a document (PDF, DOCX, XLSX/XLSM, extracted as text/Markdown).",
 			InputSchema: map[string]any{
 				"type":     "object",
 				"required": []string{"session_id", "path"},
 				"properties": map[string]any{
 					"session_id": map[string]any{"type": "string", "description": "Active session_id from init_workspace."},
 					"path":       map[string]any{"type": "string", "description": "Relative or absolute file path."},
-					"start_line": map[string]any{"type": "integer", "description": "1-based start line (default 1)."},
+					"start_line": map[string]any{"type": "integer", "description": "1-based start line (default 1; negative values tail the last N lines)."},
 					"end_line":   map[string]any{"type": "integer", "description": "1-based inclusive end line (default start_line + 299)."},
 				},
 			},
@@ -225,16 +228,29 @@ func registeredTools() []toolDef {
 		},
 		{
 			Name:        "edit_file",
-			Description: "Apply a targeted search-and-replace edit to an existing file and return a unified diff.",
+			Description: "Apply one or more targeted search-and-replace edits to an existing file and return a unified diff.",
 			InputSchema: map[string]any{
 				"type":     "object",
-				"required": []string{"session_id", "path", "old_text", "new_text"},
+				"required": []string{"session_id", "path"},
 				"properties": map[string]any{
 					"session_id":  map[string]any{"type": "string", "description": "Active session_id from init_workspace."},
 					"path":        map[string]any{"type": "string", "description": "Relative or absolute file path."},
-					"old_text":    map[string]any{"type": "string", "description": "Exact text to replace."},
-					"new_text":    map[string]any{"type": "string", "description": "Replacement text."},
+					"old_text":    map[string]any{"type": "string", "description": "Exact text to replace (single-edit mode)."},
+					"new_text":    map[string]any{"type": "string", "description": "Replacement text (single-edit mode)."},
 					"replace_all": map[string]any{"type": "boolean", "description": "Replace all occurrences instead of requiring a unique match."},
+					"edits": map[string]any{
+						"type":        "array",
+						"description": "Ordered list of edits applied sequentially (alternative to old_text/new_text).",
+						"items": map[string]any{
+							"type":     "object",
+							"required": []string{"old_text", "new_text"},
+							"properties": map[string]any{
+								"old_text":    map[string]any{"type": "string", "description": "Exact text to replace."},
+								"new_text":    map[string]any{"type": "string", "description": "Replacement text."},
+								"replace_all": map[string]any{"type": "boolean", "description": "Replace all occurrences instead of requiring a unique match."},
+							},
+						},
+					},
 				},
 			},
 			Annotations: toolAnnotations{ReadOnlyHint: false, DestructiveHint: true, IdempotentHint: false, OpenWorldHint: false},
@@ -268,6 +284,8 @@ func registeredTools() []toolDef {
 					"cwd":        map[string]any{"type": "string", "description": "Optional working directory (for start)."},
 					"input":      map[string]any{"type": "string", "description": "Text to write to task stdin (for send_input; include \\n to submit a line)."},
 					"tail_bytes": map[string]any{"type": "integer", "description": "Max bytes of stdout/stderr tail to return on poll (default 8192)."},
+					"wait_ms":    map[string]any{"type": "integer", "description": "For send_input or poll: wait up to this many ms (max 30000) for new output or exit and return only the delta."},
+					"idle_ms":    map[string]any{"type": "integer", "description": "With wait_ms: return early once output is quiet for this many ms (default 500)."},
 				},
 			},
 			Annotations: toolAnnotations{ReadOnlyHint: false, DestructiveHint: false, IdempotentHint: false, OpenWorldHint: true},

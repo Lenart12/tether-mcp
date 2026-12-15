@@ -4,17 +4,35 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/Lenart12/tether-mcp/internal/hostagent"
+	"github.com/Lenart12/tether-mcp/internal/media"
 	"github.com/Lenart12/tether-mcp/internal/version"
 )
 
 func main() {
+	if len(os.Args) >= 3 && os.Args[1] == "__extract" {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		text, err := media.ExtractFile(ctx, os.Args[2], media.DefaultLimits())
+		cancel()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		if _, err := io.WriteString(os.Stdout, text); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	slog.SetDefault(logger)
 
@@ -28,10 +46,17 @@ func main() {
 	rootsRaw := flag.String("workspaces", "", "Comma-separated workspace roots to advertise (overrides config.json)")
 	defaultWS := flag.String("default-workspace", "", "Default working directory for sessions on this host (overrides config.json)")
 	allowInsecureWS := flag.Bool("allow-insecure-ws", false, "Allow cleartext ws:// to non-loopback brokers (dev only)")
+	securityModeFlag := flag.String("security-mode", "", "Filesystem access mode: jailed | full (overrides config.json)")
+	allowShellFlag := flag.Bool("allow-shell", true, "Allow remote shell execution (run_command and manage_task) on this host")
 	sleepModeFlag := flag.String("sleep-mode", "", "Prevent sleep mode: off | while_active | always (overrides config.json)")
 	keepInTrayFlag := flag.Bool("keep-in-tray", true, "Keep running in the system tray when closing the window")
 	startMinimizedFlag := flag.Bool("start-minimized", false, "Start hidden in the system tray")
 	noUI := flag.Bool("no-ui", envOr("TETHER_HOST_NO_UI", "0") == "1", "Run headless without opening the desktop UI window")
+	standalone := flag.Bool("standalone", envOr("TETHER_HOST_STANDALONE", "0") == "1" || strings.EqualFold(envOr("TETHER_HOST_STANDALONE", ""), "true"), "Run embedded single-host MCP server without a remote broker")
+	listenAddr := flag.String("listen", envOr("TETHER_LISTEN_ADDR", "127.0.0.1:8787"), "Listen address for --standalone HTTP/MCP server")
+	publicURL := flag.String("public-url", envOr("TETHER_PUBLIC_URL", ""), "Public base URL for --standalone OAuth/MCP endpoints (defaults to http://<listen>)")
+	dataDir := flag.String("data-dir", envOr("TETHER_DATA_DIR", ""), "Data directory for --standalone SQLite database (default ~/.config/tether-host/standalone-data)")
+	allowedEmail := flag.String("allowed-email", envOr("TETHER_ALLOWED_EMAILS", ""), "Comma-separated allowed emails when using Google OIDC in --standalone mode")
 	installShortcut := flag.Bool("install-desktop", false, "Install Linux .desktop launcher & icon and exit")
 	showVersion := flag.Bool("version", false, "Print version information and exit")
 	flag.Parse()
@@ -95,6 +120,19 @@ func main() {
 		envSet["start_minimized"] = true
 		envVals.StartMinimized = v == "1" || strings.EqualFold(v, "true")
 	}
+	if v, ok := os.LookupEnv("TETHER_HOST_SECURITY_MODE"); ok && strings.TrimSpace(v) != "" {
+		mode, err := hostagent.NormalizeSecurityMode(v)
+		if err != nil {
+			logger.Error("invalid TETHER_HOST_SECURITY_MODE", "err", err)
+			os.Exit(1)
+		}
+		envSet["security_mode"] = true
+		envVals.SecurityMode = mode
+	}
+	if v, ok := os.LookupEnv("TETHER_HOST_ALLOW_SHELL"); ok && strings.TrimSpace(v) != "" {
+		envSet["allow_shell"] = true
+		envVals.AllowShell = v == "1" || strings.EqualFold(v, "true")
+	}
 
 	// Collect explicitly passed CLI flag overrides (CLI > Env > config.json > defaults).
 	cliOverrides := map[string]bool{}
@@ -133,6 +171,17 @@ func main() {
 		case "start-minimized":
 			cliOverrides["start_minimized"] = true
 			cliVals.StartMinimized = *startMinimizedFlag
+		case "security-mode":
+			mode, err := hostagent.NormalizeSecurityMode(*securityModeFlag)
+			if err != nil {
+				logger.Error("invalid --security-mode flag", "err", err)
+				os.Exit(1)
+			}
+			cliOverrides["security_mode"] = true
+			cliVals.SecurityMode = mode
+		case "allow-shell":
+			cliOverrides["allow_shell"] = true
+			cliVals.AllowShell = *allowShellFlag
 		}
 	})
 
@@ -146,6 +195,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	allowShell := eff.AllowShell
 	client, err := hostagent.NewClient(hostagent.Config{
 		BrokerURL:        eff.BrokerURL,
 		AllowInsecureWS:  eff.AllowInsecureWS,
@@ -156,6 +206,9 @@ func main() {
 		HomeDir:          eff.HomeDir,
 		WorkspaceRoots:   eff.WorkspaceRoots,
 		DefaultWorkspace: eff.DefaultWorkspace,
+		SecurityMode:     eff.SecurityMode,
+		AllowShell:       &allowShell,
+		DirectoryRules:   eff.DirectoryRules,
 		Interactive:      !*noUI,
 		OnStatusChange: func(status, msg string) {
 			logger.Info("host tunnel status", "status", status, "message", msg)
@@ -164,6 +217,21 @@ func main() {
 	if err != nil {
 		logger.Error("failed to initialize tether-host client", "err", err)
 		os.Exit(1)
+	}
+
+	if *standalone {
+		defer client.Executor().StopAllTasks()
+		if err := runStandalone(ctx, stop, client, standaloneOptions{
+			ListenAddr:    *listenAddr,
+			PublicURL:     *publicURL,
+			DataDir:       *dataDir,
+			AllowedEmails: splitCSV(*allowedEmail),
+		}, logger); err != nil {
+			logger.Error("standalone server exited with error", "err", err)
+			os.Exit(1)
+		}
+		logger.Info("tether-host stopped")
+		return
 	}
 
 	rt := hostagent.NewDesktopRuntime(client, cfgMgr)
@@ -178,6 +246,8 @@ func main() {
 		"broker", eff.BrokerURL,
 		"headless", *noUI,
 		"sleep_mode", eff.SleepMode,
+		"security_mode", eff.SecurityMode,
+		"allow_shell", eff.AllowShell,
 	)
 
 	if *noUI {

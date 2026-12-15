@@ -138,7 +138,8 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 // --- OAuth 2.1 Authorization -> Google OIDC Redirect ---
 
 func (s *Server) handleAuthorize(w http.ResponseWriter, r *http.Request) {
-	if s.cfg.GoogleClientID == "" || s.cfg.GoogleClientSecret == "" {
+	localAuth := s.LocalAuthEnabled()
+	if !localAuth && (s.cfg.GoogleClientID == "" || s.cfg.GoogleClientSecret == "") {
 		http.Error(w, "Google OIDC credentials are not configured on this broker", http.StatusServiceUnavailable)
 		return
 	}
@@ -176,7 +177,7 @@ func (s *Server) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 	internalState := randomHex(24)
 	nonce := randomHex(16)
 	now := time.Now().UTC()
-	if err := s.store.SaveAuthRequest(r.Context(), store.OAuthAuthRequest{
+	authReq := store.OAuthAuthRequest{
 		State:               internalState,
 		ClientID:            clientID,
 		RedirectURI:         redirectURI,
@@ -187,7 +188,23 @@ func (s *Server) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 		GoogleNonce:         nonce,
 		CreatedAt:           now,
 		ExpiresAt:           now.Add(authRequestTTL),
-	}); err != nil {
+	}
+
+	if localAuth {
+		if user, ok := s.sessionUserFromRequest(r); ok {
+			s.renderOAuthConsent(w, r, &authReq, user)
+			return
+		}
+		if err := s.store.SaveAuthRequest(r.Context(), authReq); err != nil {
+			redirectOAuthError(w, r, redirectURI, clientState, "server_error", "failed to create auth request")
+			return
+		}
+		s.mintLocalApprovalCode()
+		s.renderLocalAuthForm(w, http.StatusOK, internalState, "", "")
+		return
+	}
+
+	if err := s.store.SaveAuthRequest(r.Context(), authReq); err != nil {
 		redirectOAuthError(w, r, redirectURI, clientState, "server_error", "failed to create auth request")
 		return
 	}

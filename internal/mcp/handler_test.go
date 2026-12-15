@@ -3,7 +3,9 @@ package mcp
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -27,8 +29,8 @@ func (stubRuntime) Remove(context.Context, string) error { return nil }
 func (stubRuntime) Snapshot(_ context.Context, _, ws string) (*protocol.WorkspaceSnapshot, error) {
 	return &protocol.WorkspaceSnapshot{Workspace: ws, DownstreamMCPs: []string{}}, nil
 }
-func (stubRuntime) ViewFile(_ context.Context, _, _ string, p protocol.ViewFileParams) (string, error) {
-	return "File: " + p.Path, nil
+func (stubRuntime) ViewFile(_ context.Context, _, _ string, p protocol.ViewFileParams) (string, *protocol.Image, error) {
+	return "File: " + p.Path, nil, nil
 }
 func (stubRuntime) CreateFile(_ context.Context, _, _ string, p protocol.CreateFileParams) (string, error) {
 	return "Wrote " + p.Path, nil
@@ -473,5 +475,183 @@ func TestRunCommandRunningIndicatorDelay(t *testing.T) {
 	}
 	if len(b.RunningToolCalls(sid)) != 0 {
 		t.Fatalf("expected running calls cleared after panic")
+	}
+}
+
+func TestMCPBatchHardening(t *testing.T) {
+	h := NewHandler(nil, "")
+
+	makeBatch := func(n int) string {
+		items := make([]string, n)
+		for i := range items {
+			items[i] = fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"ping"}`, i+1)
+		}
+		return "[" + strings.Join(items, ",") + "]"
+	}
+
+	postBatch := func(version, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewBufferString(body))
+		req.Header.Set("Content-Type", "application/json")
+		if version != "" {
+			req.Header.Set("MCP-Protocol-Version", version)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	for _, ver := range []string{"2025-06-18", "2025-11-25"} {
+		rec := postBatch(ver, makeBatch(1))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("version %s: expected 400, got %d (%s)", ver, rec.Code, rec.Body.String())
+		}
+		var resp rpcResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || resp.Error == nil || resp.Error.Code != -32600 {
+			t.Fatalf("version %s: expected -32600 error, got %s", ver, rec.Body.String())
+		}
+		if !strings.Contains(resp.Error.Message, ver) {
+			t.Fatalf("version %s: expected error message to mention version, got %q", ver, resp.Error.Message)
+		}
+	}
+
+	for _, ver := range []string{"", "2025-03-26"} {
+		rec := postBatch(ver, makeBatch(maxMCPBatchSize))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("version %q batch of %d: expected 200, got %d (%s)", ver, maxMCPBatchSize, rec.Code, rec.Body.String())
+		}
+		var resps []rpcResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resps); err != nil || len(resps) != maxMCPBatchSize {
+			t.Fatalf("version %q batch of %d: expected %d responses, err=%v body=%s", ver, maxMCPBatchSize, maxMCPBatchSize, err, rec.Body.String())
+		}
+
+		rec = postBatch(ver, makeBatch(maxMCPBatchSize+1))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("version %q batch of %d: expected 400, got %d (%s)", ver, maxMCPBatchSize+1, rec.Code, rec.Body.String())
+		}
+		var resp rpcResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || resp.Error == nil || resp.Error.Code != -32600 {
+			t.Fatalf("version %q batch of %d: expected -32600 error, got %s", ver, maxMCPBatchSize+1, rec.Body.String())
+		}
+		if !strings.Contains(resp.Error.Message, "exceeds maximum size of 8") {
+			t.Fatalf("version %q batch of %d: unexpected error message %q", ver, maxMCPBatchSize+1, resp.Error.Message)
+		}
+	}
+}
+
+type imageStubRuntime struct {
+	stubRuntime
+	caption string
+	img     *protocol.Image
+}
+
+func (r imageStubRuntime) ViewFile(_ context.Context, _, _ string, _ protocol.ViewFileParams) (string, *protocol.Image, error) {
+	return r.caption, r.img, nil
+}
+
+func TestMCPViewFileImageAndPiggyback(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "img.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	authSrv, err := auth.NewServer(ctx, st, auth.Config{PublicURL: "https" + "://tether.test"})
+	if err != nil {
+		t.Fatalf("new auth: %v", err)
+	}
+	u, err := st.UpsertUserByGoogleSub(ctx, store.User{ID: "u1", GoogleSub: "sub1", Email: "dev@test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, err := authSrv.MintAccessToken(u, "mcp")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rawPNG := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0x00, 0x00, 0x00, 0x0d}
+	wantB64 := base64.StdEncoding.EncodeToString(rawPNG)
+	caption := "File: /workspace/screen.png [image/png 1280x720, 12 B]"
+	rt := imageStubRuntime{
+		caption: caption,
+		img: &protocol.Image{
+			Data:     rawPNG,
+			MimeType: "image/png",
+			Width:    1280,
+			Height:   720,
+			Size:     int64(len(rawPNG)),
+		},
+	}
+
+	b := broker.New(st, rt, broker.Config{DefaultWorkspace: "/workspace", IdleTTL: 30 * time.Minute})
+	mcpHandler := authSrv.RequireAuth(NewHandler(b, authSrv.PublicURL()))
+
+	initRec := postRPC(t, mcpHandler, tok, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"init_workspace","arguments":{"target":"sandbox","title":"Image test"}}}`)
+	if initRec.Code != http.StatusOK {
+		t.Fatalf("init_workspace failed: %d %s", initRec.Code, initRec.Body.String())
+	}
+	var initResp struct {
+		Result callToolResult `json:"result"`
+	}
+	if err := json.Unmarshal(initRec.Body.Bytes(), &initResp); err != nil {
+		t.Fatalf("decode init_workspace: %v", err)
+	}
+	var snap protocol.WorkspaceSnapshot
+	if err := json.Unmarshal([]byte(initResp.Result.Content[0].Text), &snap); err != nil || snap.SessionID == "" {
+		t.Fatalf("decode snapshot: %v", err)
+	}
+
+	// Queue a user note to verify piggybacked events append as Content[2].
+	if _, err := b.AddUserNote(ctx, u.ID, snap.SessionID, "Check the header alignment"); err != nil {
+		t.Fatalf("add user note: %v", err)
+	}
+
+	rec := postRPC(t, mcpHandler, tok, fmt.Sprintf(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"view_file","arguments":{"session_id":%q,"path":"screen.png"}}}`, snap.SessionID))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("view_file failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	var resp struct {
+		Result callToolResult `json:"result"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode view_file: %v", err)
+	}
+	if resp.Result.IsError {
+		t.Fatalf("unexpected tool error: %+v", resp.Result)
+	}
+	if len(resp.Result.Content) != 3 {
+		t.Fatalf("expected 3 content blocks (caption, image, piggyback), got %d: %+v", len(resp.Result.Content), resp.Result.Content)
+	}
+	if resp.Result.Content[0].Type != "text" || resp.Result.Content[0].Text != caption {
+		t.Fatalf("Content[0] = %+v, want text caption %q", resp.Result.Content[0], caption)
+	}
+	if resp.Result.Content[1].Type != "image" || resp.Result.Content[1].MimeType != "image/png" || resp.Result.Content[1].Data != wantB64 {
+		t.Fatalf("Content[1] = %+v, want image/png with base64 %q", resp.Result.Content[1], wantB64)
+	}
+	if resp.Result.Content[2].Type != "text" || !strings.Contains(resp.Result.Content[2].Text, "Check the header alignment") {
+		t.Fatalf("Content[2] = %+v, want piggybacked user note", resp.Result.Content[2])
+	}
+
+	// Verify SQLite tool call log stores only the caption and no base64 image data.
+	logs, err := st.ListToolCallsBySession(ctx, u.ID, snap.SessionID, 10)
+	if err != nil {
+		t.Fatalf("list tool calls: %v", err)
+	}
+	var viewLog *protocol.ToolCallLog
+	for i := range logs {
+		if logs[i].ToolName == "view_file" {
+			viewLog = &logs[i]
+			break
+		}
+	}
+	if viewLog == nil {
+		t.Fatalf("view_file tool call not recorded in SQLite")
+	}
+	if viewLog.Output != caption {
+		t.Fatalf("stored SQLite output = %q, want %q", viewLog.Output, caption)
+	}
+	if strings.Contains(viewLog.Output, wantB64) {
+		t.Fatalf("stored SQLite output must not contain base64 image data")
 	}
 }

@@ -33,6 +33,12 @@ type NotificationRecord struct {
 	ReceivedAt time.Time `json:"received_at"`
 }
 
+// LocalAuthCode holds an active standalone OAuth approval code for display in the desktop UI.
+type LocalAuthCode struct {
+	Code      string    `json:"code"`
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
 // HostStatusSnapshot describes the live desktop host state exposed to Wails UI & tray.
 type HostStatusSnapshot struct {
 	HostID           string                   `json:"host_id"`
@@ -41,6 +47,7 @@ type HostStatusSnapshot struct {
 	IdentityPath     string                   `json:"identity_path"`
 	BrokerURL        string                   `json:"broker_url"`
 	BrokerWebURL     string                   `json:"broker_web_url,omitempty"`
+	Standalone       bool                     `json:"standalone"`
 	DefaultWorkspace string                   `json:"default_workspace"`
 	Status           string                   `json:"status"`
 	Message          string                   `json:"message"`
@@ -55,6 +62,7 @@ type HostStatusSnapshot struct {
 	ActiveSessions   int                      `json:"active_sessions"`
 	Workspaces       []protocol.WorkspaceInfo `json:"workspaces"`
 	Notifications    []NotificationRecord     `json:"notifications"`
+	LocalAuthCode    *LocalAuthCode           `json:"local_auth_code,omitempty"`
 	UpdatedAt        time.Time                `json:"updated_at"`
 }
 
@@ -68,19 +76,24 @@ type DesktopRuntime struct {
 	sseCli    *http.Client
 	sseKickCh chan struct{}
 
-	mu             sync.RWMutex
-	status         string
-	message        string
-	sseConnected   bool
-	sseCancel      context.CancelFunc
-	activeSessions map[string]bool
-	notifs         []NotificationRecord
-	updatedAt      time.Time
-	externalNotify DesktopNotifier
-	onStatusChange func(HostStatusSnapshot)
-	onConfigChange func(ConfigView)
-	onUIEvent      func(protocol.UIStreamEvent)
-	onSSEState     func(bool)
+	mu                  sync.RWMutex
+	status              string
+	message             string
+	sseConnected        bool
+	sseCancel           context.CancelFunc
+	standaloneActive    bool
+	standaloneLocalURL  string
+	standalonePublicURL string
+	standaloneUIToken   string
+	localAuthCode       *LocalAuthCode
+	activeSessions      map[string]bool
+	notifs              []NotificationRecord
+	updatedAt           time.Time
+	externalNotify      DesktopNotifier
+	onStatusChange      func(HostStatusSnapshot)
+	onConfigChange      func(ConfigView)
+	onUIEvent           func(protocol.UIStreamEvent)
+	onSSEState          func(bool)
 }
 
 // NewDesktopRuntime creates a unified desktop runtime around client and cfgMgr.
@@ -115,8 +128,17 @@ func NewDesktopRuntime(client *Client, cfgMgr *ConfigManager) *DesktopRuntime {
 			rt.ReconcileSleep()
 		})
 	}
+	if cfgMgr != nil {
+		rt.applyPolicy(cfgMgr.Effective())
+	}
 	rt.ReconcileSleep()
 	return rt
+}
+
+func (r *DesktopRuntime) applyPolicy(eff PersistedConfig) {
+	if r.client != nil && r.client.Executor() != nil {
+		r.client.Executor().SetPolicy(PolicyFromConfig(eff))
+	}
 }
 
 // SetStatusListener registers a callback invoked whenever HostStatusSnapshot changes.
@@ -150,12 +172,73 @@ func (r *DesktopRuntime) SetSSEStateListener(fn func(bool)) {
 // SetStatus records the current tunnel/pairing status and notifies listeners.
 func (r *DesktopRuntime) SetStatus(st, msg string) {
 	r.mu.Lock()
+	if r.standaloneActive {
+		r.mu.Unlock()
+		return
+	}
 	r.status = st
 	r.message = msg
 	r.updatedAt = time.Now().UTC()
 	r.mu.Unlock()
 	r.ReconcileSleep()
 	r.emitStatus()
+}
+
+// SetStandaloneBackend routes API proxy and SSE bridge traffic to an embedded standalone server.
+func (r *DesktopRuntime) SetStandaloneBackend(localBaseURL, publicWebURL, uiToken string) {
+	r.mu.Lock()
+	r.standaloneActive = true
+	r.standaloneLocalURL = strings.TrimRight(strings.TrimSpace(localBaseURL), "/")
+	r.standalonePublicURL = strings.TrimRight(strings.TrimSpace(publicWebURL), "/")
+	r.standaloneUIToken = strings.TrimSpace(uiToken)
+	r.status = "connected"
+	r.message = "Running in standalone mode"
+	r.updatedAt = time.Now().UTC()
+	cancel := r.sseCancel
+	r.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	r.kickSSE()
+	r.ReconcileSleep()
+	r.emitStatus()
+}
+
+// ClearStandaloneBackend disables standalone routing and restores remote broker routing.
+func (r *DesktopRuntime) ClearStandaloneBackend() {
+	r.mu.Lock()
+	r.standaloneActive = false
+	r.standaloneLocalURL = ""
+	r.standalonePublicURL = ""
+	r.standaloneUIToken = ""
+	r.activeSessions = make(map[string]bool)
+	r.updatedAt = time.Now().UTC()
+	cancel := r.sseCancel
+	r.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	r.kickSSE()
+	r.ReconcileSleep()
+	r.emitStatus()
+}
+
+func (r *DesktopRuntime) backendTarget() (baseURL, token string, standalone bool) {
+	r.mu.RLock()
+	if r.standaloneActive {
+		base := r.standaloneLocalURL
+		tok := r.standaloneUIToken
+		r.mu.RUnlock()
+		return base, tok, true
+	}
+	r.mu.RUnlock()
+	if r.client == nil {
+		return "", "", false
+	}
+	tok, _ := r.client.UIToken()
+	return strings.TrimRight(r.client.BrokerWebURL(), "/"), tok, false
 }
 
 // RecordNotification appends a desktop notification (capped at 100 items) and forwards it to the OS notifier.
@@ -229,6 +312,7 @@ func (r *DesktopRuntime) ApplyConfigPatch(p ConfigPatch) (ConfigView, error) {
 			true,
 		)
 	}
+	r.applyPolicy(view.Effective)
 	r.ReconcileSleep()
 	r.emitConfig(view)
 	r.emitStatus()
@@ -285,6 +369,31 @@ func (r *DesktopRuntime) Close() {
 	}
 }
 
+// SetLocalAuthCode publishes an active standalone OAuth approval code to the desktop UI.
+func (r *DesktopRuntime) SetLocalAuthCode(code string, expiresAt time.Time) {
+	r.mu.Lock()
+	r.localAuthCode = &LocalAuthCode{
+		Code:      strings.TrimSpace(code),
+		ExpiresAt: expiresAt.UTC(),
+	}
+	r.updatedAt = time.Now().UTC()
+	r.mu.Unlock()
+	r.emitStatus()
+}
+
+// ClearLocalAuthCode removes any displayed standalone OAuth approval code.
+func (r *DesktopRuntime) ClearLocalAuthCode() {
+	r.mu.Lock()
+	if r.localAuthCode == nil {
+		r.mu.Unlock()
+		return
+	}
+	r.localAuthCode = nil
+	r.updatedAt = time.Now().UTC()
+	r.mu.Unlock()
+	r.emitStatus()
+}
+
 // Snapshot returns a thread-safe HostStatusSnapshot for the UI and tray.
 func (r *DesktopRuntime) Snapshot() HostStatusSnapshot {
 	r.mu.RLock()
@@ -294,6 +403,13 @@ func (r *DesktopRuntime) Snapshot() HostStatusSnapshot {
 	activeSess := len(r.activeSessions)
 	updatedAt := r.updatedAt
 	notifs := append([]NotificationRecord(nil), r.notifs...)
+	standaloneActive := r.standaloneActive
+	standalonePublicURL := r.standalonePublicURL
+	var localCode *LocalAuthCode
+	if r.localAuthCode != nil && time.Now().UTC().Before(r.localAuthCode.ExpiresAt) {
+		cp := *r.localAuthCode
+		localCode = &cp
+	}
 	r.mu.RUnlock()
 
 	snap := HostStatusSnapshot{
@@ -302,6 +418,7 @@ func (r *DesktopRuntime) Snapshot() HostStatusSnapshot {
 		SSEConnected:   sseConn,
 		ActiveSessions: activeSess,
 		Notifications:  notifs,
+		LocalAuthCode:  localCode,
 		UpdatedAt:      updatedAt,
 	}
 	if r.cfgMgr != nil {
@@ -332,6 +449,12 @@ func (r *DesktopRuntime) Snapshot() HostStatusSnapshot {
 			snap.RunningTasks = r.client.Executor().RunningTaskCount()
 		}
 	}
+	if standaloneActive {
+		snap.Status = "connected"
+		snap.HasUIToken = true
+		snap.BrokerWebURL = standalonePublicURL
+		snap.Standalone = true
+	}
 	return snap
 }
 
@@ -354,7 +477,8 @@ func (r *DesktopRuntime) emitConfig(v ConfigView) {
 }
 
 func (r *DesktopRuntime) kickSSE() {
-	if r.client == nil || !r.client.HasUIToken() {
+	baseURL, tok, _ := r.backendTarget()
+	if baseURL == "" || tok == "" {
 		r.mu.RLock()
 		cancel := r.sseCancel
 		r.mu.RUnlock()
@@ -404,16 +528,15 @@ func (r *DesktopRuntime) BrokerProxyHandler() http.Handler {
 			http.NotFound(w, req)
 			return
 		}
-		if r.client == nil {
+		baseURL, tok, isStandalone := r.backendTarget()
+		if !isStandalone && r.client == nil {
 			writeProxyError(w, http.StatusServiceUnavailable, "host client not initialized")
 			return
 		}
-		baseURL := strings.TrimRight(r.client.BrokerWebURL(), "/")
 		if baseURL == "" {
 			writeProxyError(w, http.StatusServiceUnavailable, "broker URL not configured")
 			return
 		}
-		tok, _ := r.client.UIToken()
 		if tok == "" {
 			writeProxyError(w, http.StatusUnauthorized, "host is not paired or approved yet")
 			return
@@ -457,10 +580,15 @@ func (r *DesktopRuntime) BrokerProxyHandler() http.Handler {
 		}
 		if resp.StatusCode == http.StatusUnauthorized {
 			_ = resp.Body.Close()
-			if freshTok, _, rErr := r.client.RefreshUIToken(req.Context()); rErr == nil && freshTok != "" {
-				resp, err = doReq(freshTok)
-				if err != nil {
-					writeProxyError(w, http.StatusBadGateway, fmt.Sprintf("broker unreachable: %v", err))
+			if !isStandalone && r.client != nil {
+				if freshTok, _, rErr := r.client.RefreshUIToken(req.Context()); rErr == nil && freshTok != "" {
+					resp, err = doReq(freshTok)
+					if err != nil {
+						writeProxyError(w, http.StatusBadGateway, fmt.Sprintf("broker unreachable: %v", err))
+						return
+					}
+				} else {
+					writeProxyError(w, http.StatusUnauthorized, "host UI session expired or revoked")
 					return
 				}
 			} else {
@@ -487,14 +615,13 @@ func (r *DesktopRuntime) BrokerProxyHandler() http.Handler {
 // DownloadWorkspaceFile downloads a file from a persistent sandbox workspace on the Broker
 // using the host UI Bearer JWT and writes it atomically to destPath.
 func (r *DesktopRuntime) DownloadWorkspaceFile(ctx context.Context, workspace, relPath, destPath string) error {
-	if r.client == nil {
+	baseURL, tok, isStandalone := r.backendTarget()
+	if !isStandalone && r.client == nil {
 		return errors.New("host client not initialized")
 	}
-	baseURL := strings.TrimRight(r.client.BrokerWebURL(), "/")
 	if baseURL == "" {
 		return errors.New("broker URL not configured")
 	}
-	tok, _ := r.client.UIToken()
 	if tok == "" {
 		return errors.New("host is not connected to broker")
 	}
@@ -516,6 +643,9 @@ func (r *DesktopRuntime) DownloadWorkspaceFile(ctx context.Context, workspace, r
 	}
 	if resp.StatusCode == http.StatusUnauthorized {
 		_ = resp.Body.Close()
+		if isStandalone || r.client == nil {
+			return errors.New("unauthorized downloading workspace file")
+		}
 		freshTok, _, rErr := r.client.RefreshUIToken(ctx)
 		if rErr != nil || freshTok == "" {
 			return errors.New("unauthorized downloading workspace file")
@@ -568,7 +698,8 @@ func (r *DesktopRuntime) RunSSEBridge(ctx context.Context) {
 			r.setSSEState(false)
 			return
 		}
-		if r.client == nil || !r.client.HasUIToken() || r.client.BrokerWebURL() == "" {
+		baseURL, tok, _ := r.backendTarget()
+		if baseURL == "" || tok == "" {
 			r.setSSEState(false)
 			select {
 			case <-ctx.Done():
@@ -622,8 +753,7 @@ func (r *DesktopRuntime) setSSEState(connected bool) {
 }
 
 func (r *DesktopRuntime) streamSSEOnce(ctx context.Context) (bool, error) {
-	baseURL := strings.TrimRight(r.client.BrokerWebURL(), "/")
-	tok, _ := r.client.UIToken()
+	baseURL, tok, isStandalone := r.backendTarget()
 	if baseURL == "" || tok == "" {
 		return false, errors.New("missing broker URL or UI token")
 	}
@@ -652,10 +782,13 @@ func (r *DesktopRuntime) streamSSEOnce(ctx context.Context) (bool, error) {
 	}
 	if resp.StatusCode == http.StatusUnauthorized {
 		_ = resp.Body.Close()
-		if _, _, rErr := r.client.RefreshUIToken(ctx); rErr != nil {
-			return false, rErr
+		if !isStandalone && r.client != nil {
+			if _, _, rErr := r.client.RefreshUIToken(ctx); rErr != nil {
+				return false, rErr
+			}
+			return false, errors.New("ui token refreshed after 401")
 		}
-		return false, errors.New("ui token refreshed after 401")
+		return false, errors.New("unauthorized SSE stream")
 	}
 	if resp.StatusCode != http.StatusOK {
 		_ = resp.Body.Close()
@@ -724,12 +857,8 @@ func (r *DesktopRuntime) streamSSEOnce(ctx context.Context) (bool, error) {
 }
 
 func (r *DesktopRuntime) refreshActiveHostSessions(ctx context.Context) {
-	if r.client == nil {
-		return
-	}
-	baseURL := strings.TrimRight(r.client.BrokerWebURL(), "/")
-	tok, _ := r.client.UIToken()
-	if baseURL == "" || tok == "" {
+	baseURL, tok, _ := r.backendTarget()
+	if baseURL == "" || tok == "" || r.client == nil {
 		return
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/api/sessions", nil)

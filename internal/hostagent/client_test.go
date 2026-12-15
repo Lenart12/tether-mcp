@@ -13,6 +13,7 @@ import (
 	"github.com/Lenart12/tether-mcp/internal/broker"
 	"github.com/Lenart12/tether-mcp/internal/protocol"
 	"github.com/Lenart12/tether-mcp/internal/store"
+	"github.com/Lenart12/tether-mcp/internal/version"
 )
 
 func TestHostPairingConfigSyncRemoteExecAndNotify(t *testing.T) {
@@ -206,6 +207,9 @@ reuseOK:
 	if !brk.Hosts().IsOnline(hostID) {
 		t.Fatalf("expected host %s to be online after approval", hostID)
 	}
+	if gotVer := brk.Hosts().HostVersion(hostID); gotVer != version.Version {
+		t.Fatalf("expected host version %q propagated in AuthResponse, got %q", version.Version, gotVer)
+	}
 
 	syncedRulePath := filepath.Join(brokerDataDir, "configs", user.ID, hostID, "gemini-rules", "style.md")
 	syncDeadline := time.Now().Add(5 * time.Second)
@@ -234,12 +238,12 @@ reuseOK:
 	}); err != nil {
 		t.Fatalf("remote create_file failed: %v", err)
 	}
-	viewed, err := brk.ViewFile(ctx, user.ID, protocol.ViewFileParams{
+	viewed, img, err := brk.ViewFile(ctx, user.ID, protocol.ViewFileParams{
 		SessionID: sessID,
 		Path:      "notes.txt",
 	})
-	if err != nil || !strings.Contains(viewed, "hello from broker") {
-		t.Fatalf("remote view_file failed: out=%q err=%v", viewed, err)
+	if err != nil || img != nil || !strings.Contains(viewed, "hello from broker") {
+		t.Fatalf("remote view_file failed: out=%q img=%v err=%v", viewed, img, err)
 	}
 
 	// 5. Enqueue event while idle -> Broker pushes desktop notification over WS tunnel to host client.

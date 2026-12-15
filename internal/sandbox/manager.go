@@ -22,6 +22,7 @@ import (
 	"github.com/docker/docker/client"
 	"github.com/docker/docker/pkg/stdcopy"
 
+	"github.com/Lenart12/tether-mcp/internal/fileops"
 	"github.com/Lenart12/tether-mcp/internal/protocol"
 	"github.com/Lenart12/tether-mcp/internal/version"
 )
@@ -65,7 +66,7 @@ type Runtime interface {
 	Spawn(ctx context.Context, opts SpawnOptions) (*SpawnResult, error)
 	Remove(ctx context.Context, containerID string) error
 	Snapshot(ctx context.Context, containerID, workspace string) (*protocol.WorkspaceSnapshot, error)
-	ViewFile(ctx context.Context, containerID, workspace string, p protocol.ViewFileParams) (string, error)
+	ViewFile(ctx context.Context, containerID, workspace string, p protocol.ViewFileParams) (string, *protocol.Image, error)
 	CreateFile(ctx context.Context, containerID, workspace string, p protocol.CreateFileParams) (string, error)
 	EditFile(ctx context.Context, containerID, workspace string, p protocol.EditFileParams) (string, error)
 	RunCommand(ctx context.Context, userID, containerID, workspace string, p protocol.RunCommandParams) (string, error)
@@ -420,21 +421,14 @@ func (m *Manager) CleanupOrphans(ctx context.Context, activeContainerIDs map[str
 // Snapshot collects top-level files, git status, rules, and 1-line skill index inside the sandbox.
 
 func (m *Manager) spillIfLarge(ctx context.Context, containerID, text, prefix string) (string, error) {
-	if len(text) <= MaxInlineBytes {
+	if len(text) <= fileops.MaxInlineBytes {
 		return text, nil
 	}
-	safePrefix := strings.Map(func(r rune) rune {
-		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
-			return r
-		}
-		return '_'
-	}, prefix)
-	spillPath := path.Join(SpillDir, fmt.Sprintf("%s-%s.txt", safePrefix, randomHex(4)))
+	spillPath := path.Join(SpillDir, fmt.Sprintf("%s-%s.txt", fileops.SanitizeSpillPrefix(prefix), randomHex(4)))
 	if err := m.writeFile(ctx, containerID, spillPath, []byte(text)); err != nil {
-		// Fall back to truncated inline output if writing spill file fails.
-		return FormatSpilledOutput(text, "(spill write failed)"), nil
+		return fileops.FormatSpilledOutput(text, ""), nil
 	}
-	return FormatSpilledOutput(text, spillPath), nil
+	return fileops.FormatSpilledOutput(text, spillPath), nil
 }
 
 func (m *Manager) pathExists(ctx context.Context, containerID, target string) (bool, error) {
@@ -451,7 +445,7 @@ func (m *Manager) pathExists(ctx context.Context, containerID, target string) (b
 }
 
 const (
-	maxReadFileBytes = 32 * 1024 * 1024
+	maxReadFileBytes = fileops.MaxReadBytes
 	maxSymlinkHops   = 16
 )
 

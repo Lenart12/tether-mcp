@@ -9,6 +9,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Lenart12/tether-mcp/internal/fileops"
+	"github.com/Lenart12/tether-mcp/internal/media"
 	"github.com/Lenart12/tether-mcp/internal/protocol"
 )
 
@@ -53,15 +55,59 @@ func (m *Manager) Snapshot(ctx context.Context, containerID, workspace string) (
 	return snap, nil
 }
 
-// ViewFile reads a UTF-8 text file with 1-based line numbers and 10 KiB spill-to-disk.
-func (m *Manager) ViewFile(ctx context.Context, containerID, workspace string, p protocol.ViewFileParams) (string, error) {
+const documentExtractTimeout = 15 * time.Second
+
+// ViewFile reads a UTF-8 text file, detects inline raster images (PNG/JPEG/GIF/WebP up to 2 MiB),
+// or extracts text from PDF/DOCX/XLSX inside the container, with 1-based line numbers and 10 KiB spill-to-disk.
+func (m *Manager) ViewFile(ctx context.Context, containerID, workspace string, p protocol.ViewFileParams) (string, *protocol.Image, error) {
 	target := ResolvePOSIXPath(workspace, p.Path)
-	raw, err := m.readFile(ctx, containerID, target)
-	if err != nil {
-		return "", err
+
+	var content string
+	switch kind := media.DocumentKind(target); kind {
+	case "pdf", "docx", "xlsx":
+		cmd := []string{"tether-extract", target}
+		extractCtx, cancel := context.WithTimeout(ctx, documentExtractTimeout)
+		defer cancel()
+
+		out, stderr, code, err := m.execRaw(extractCtx, containerID, ResolvePOSIXPath(workspace, "."), cmd)
+		if err != nil {
+			if errors.Is(extractCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
+				return "", nil, fmt.Errorf("extract %s (%s): timed out after %s", target, kind, documentExtractTimeout)
+			}
+			return "", nil, fmt.Errorf("extract %s (%s): %w", target, kind, err)
+		}
+		if code != 0 {
+			if msg := strings.TrimSpace(stderr); msg != "" {
+				return "", nil, fmt.Errorf("extract %s (%s) failed (exit %d): %s", target, kind, code, msg)
+			}
+			return "", nil, fmt.Errorf("extract %s (%s) failed (exit %d)", target, kind, code)
+		}
+		content = out
+	default:
+		raw, err := m.readFile(ctx, containerID, target)
+		if err != nil {
+			return "", nil, err
+		}
+		if mimeType, w, h, ok := media.DetectImage(raw); ok {
+			if len(raw) > media.MaxImageBytes {
+				return "", nil, fmt.Errorf("image %s (%s, %s) exceeds the 2 MiB inline limit; resize or compress it via run_command before viewing", target, mimeType, media.FormatByteSize(int64(len(raw))))
+			}
+			size := int64(len(raw))
+			caption := media.FormatImageCaption(target, mimeType, w, h, size)
+			return caption, &protocol.Image{
+				Data:     raw,
+				MimeType: mimeType,
+				Width:    w,
+				Height:   h,
+				Size:     size,
+			}, nil
+		}
+		content = string(raw)
 	}
-	formatted := FormatViewLines(target, string(raw), p.StartLine, p.EndLine)
-	return m.spillIfLarge(ctx, containerID, formatted, "view")
+
+	formatted := FormatViewLines(target, content, p.StartLine, p.EndLine)
+	out, err := m.spillIfLarge(ctx, containerID, formatted, "view")
+	return out, nil, err
 }
 
 // CreateFile writes a new UTF-8 file (creating parent dirs), refusing overwrite unless Overwrite=true.
@@ -86,40 +132,24 @@ func (m *Manager) CreateFile(ctx context.Context, containerID, workspace string,
 	return fmt.Sprintf("Wrote %d bytes (%d lines) to %s", len(p.Content), lines, target), nil
 }
 
-// EditFile applies a targeted search-and-replace edit and returns a unified diff.
+// EditFile applies one or more targeted search-and-replace edits and returns a unified diff.
 func (m *Manager) EditFile(ctx context.Context, containerID, workspace string, p protocol.EditFileParams) (string, error) {
 	target := ResolvePOSIXPath(workspace, p.Path)
-	if p.OldText == "" {
-		return "", errors.New("old_text must not be empty")
+	hunks, err := fileops.NormalizeEditHunks(p.OldText, p.NewText, p.ReplaceAll, p.Edits)
+	if err != nil {
+		return "", err
 	}
 	raw, err := m.readFile(ctx, containerID, target)
 	if err != nil {
 		return "", err
 	}
-	original := string(raw)
-	count := strings.Count(original, p.OldText)
-	if count == 0 {
-		return "", fmt.Errorf("old_text not found in %s", target)
-	}
-	if count > 1 && !p.ReplaceAll {
-		return "", fmt.Errorf("old_text matched %d times in %s; provide more context or set replace_all=true", count, target)
-	}
-
-	var updated string
-	replaced := 1
-	if p.ReplaceAll {
-		updated = strings.ReplaceAll(original, p.OldText, p.NewText)
-		replaced = count
-	} else {
-		updated = strings.Replace(original, p.OldText, p.NewText, 1)
+	updated, diff, replaced, err := fileops.ApplyEdits(target, string(raw), hunks)
+	if err != nil {
+		return "", err
 	}
 
 	mode := m.statFileMode(ctx, containerID, target)
 	if err := m.writeFileWithMode(ctx, containerID, target, []byte(updated), mode); err != nil {
-		return "", err
-	}
-	diff, err := ComputeUnifiedDiff(target, original, updated)
-	if err != nil {
 		return "", err
 	}
 	return m.spillIfLarge(ctx, containerID, fmt.Sprintf("Updated %s (%d replacement(s)).\n%s", target, replaced, diff), "diff")

@@ -15,6 +15,7 @@ import (
 
 	"github.com/Lenart12/tether-mcp/internal/auth"
 	"github.com/Lenart12/tether-mcp/internal/protocol"
+	"github.com/Lenart12/tether-mcp/internal/safety"
 	"github.com/Lenart12/tether-mcp/internal/store"
 	"github.com/Lenart12/tether-mcp/internal/version"
 )
@@ -42,6 +43,7 @@ func (b *Broker) RegisterAPIRoutes(mux *http.ServeMux, authSrv *auth.Server) {
 			"last_selection":         u.LastSelection,
 			"dev_auth":               authSrv.DevAuthEnabled(),
 			"google_oidc":            authSrv.GoogleOIDCConfigured(),
+			"standalone":             b.cfg.Standalone,
 			"public_url":             pubURL,
 			"mcp_url":                mcpURL,
 		})
@@ -76,6 +78,9 @@ func (b *Broker) RegisterAPIRoutes(mux *http.ServeMux, authSrv *auth.Server) {
 	mux.Handle("GET /api/workspaces/{name}/download", wrap(b.handleAPIWorkspaceDownload))
 	mux.Handle("DELETE /api/workspaces/{name}", wrap(b.handleAPIDeleteWorkspace))
 	mux.Handle("GET /api/handoffs", wrap(b.handleAPIHandoffs))
+	mux.Handle("GET /api/approvals", wrap(b.handleAPIApprovals))
+	mux.Handle("POST /api/approvals/{id}/approve", wrap(b.handleAPIApproveCommand))
+	mux.Handle("POST /api/approvals/{id}/deny", wrap(b.handleAPIDenyCommand))
 	mux.Handle("GET /api/events/stream", wrap(b.handleAPIEventsStream))
 }
 
@@ -272,6 +277,75 @@ func (b *Broker) handleAPIHandoffs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeAPIJSON(w, http.StatusOK, map[string]any{"handoffs": cards})
+}
+
+func (b *Broker) handleAPIApprovals(w http.ResponseWriter, r *http.Request) {
+	u, _ := auth.UserFromContext(r.Context())
+	approvals := b.approvals.ListPending(u.ID)
+	if approvals == nil {
+		approvals = []safety.PendingApproval{}
+	}
+	writeAPIJSON(w, http.StatusOK, map[string]any{"approvals": approvals})
+}
+
+func (b *Broker) handleAPIApproveCommand(w http.ResponseWriter, r *http.Request) {
+	if auth.ViaMCPToken(r.Context()) {
+		writeAPIError(w, http.StatusForbidden, "approvals must be decided from the Tether UI")
+		return
+	}
+	u, _ := auth.UserFromContext(r.Context())
+	id := r.PathValue("id")
+	rec, err := b.approvals.Approve(u.ID, id)
+	if err != nil {
+		switch {
+		case errors.Is(err, safety.ErrApprovalNotFound):
+			writeAPIError(w, http.StatusNotFound, "approval not found")
+		case errors.Is(err, safety.ErrForbidden):
+			writeAPIError(w, http.StatusForbidden, "forbidden")
+		case errors.Is(err, safety.ErrNotPending):
+			writeAPIError(w, http.StatusConflict, err.Error())
+		default:
+			writeAPIError(w, http.StatusInternalServerError, err.Error())
+		}
+		return
+	}
+	b.events.Publish(u.ID, protocol.UIStreamEvent{
+		Type:      "approval_resolved",
+		SessionID: rec.SessionID,
+		Payload:   rec,
+		Timestamp: time.Now().UTC(),
+	})
+	writeAPIJSON(w, http.StatusOK, rec)
+}
+
+func (b *Broker) handleAPIDenyCommand(w http.ResponseWriter, r *http.Request) {
+	if auth.ViaMCPToken(r.Context()) {
+		writeAPIError(w, http.StatusForbidden, "approvals must be decided from the Tether UI")
+		return
+	}
+	u, _ := auth.UserFromContext(r.Context())
+	id := r.PathValue("id")
+	rec, err := b.approvals.Deny(u.ID, id)
+	if err != nil {
+		switch {
+		case errors.Is(err, safety.ErrApprovalNotFound):
+			writeAPIError(w, http.StatusNotFound, "approval not found")
+		case errors.Is(err, safety.ErrForbidden):
+			writeAPIError(w, http.StatusForbidden, "forbidden")
+		case errors.Is(err, safety.ErrNotPending):
+			writeAPIError(w, http.StatusConflict, err.Error())
+		default:
+			writeAPIError(w, http.StatusInternalServerError, err.Error())
+		}
+		return
+	}
+	b.events.Publish(u.ID, protocol.UIStreamEvent{
+		Type:      "approval_resolved",
+		SessionID: rec.SessionID,
+		Payload:   rec,
+		Timestamp: time.Now().UTC(),
+	})
+	writeAPIJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (b *Broker) handleAPISessionFile(w http.ResponseWriter, r *http.Request) {

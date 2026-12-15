@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"fyne.io/systray"
 	"github.com/wailsapp/wails/v2"
@@ -45,6 +46,9 @@ type HostBridge struct {
 	appCancel     context.CancelFunc
 	client        *hostagent.Client
 	rt            *hostagent.DesktopRuntime
+	cfgMgr        *hostagent.ConfigManager
+	logger        *slog.Logger
+	standalone    *standaloneRunner
 	tray          *trayController
 	updateChecker *version.Checker
 
@@ -53,12 +57,15 @@ type HostBridge struct {
 	forceQuit atomic.Bool
 }
 
-func newHostBridge(appCtx context.Context, appCancel context.CancelFunc, client *hostagent.Client, rt *hostagent.DesktopRuntime) *HostBridge {
+func newHostBridge(appCtx context.Context, appCancel context.CancelFunc, client *hostagent.Client, rt *hostagent.DesktopRuntime, cfgMgr *hostagent.ConfigManager, logger *slog.Logger) *HostBridge {
 	return &HostBridge{
 		appCtx:        appCtx,
 		appCancel:     appCancel,
 		client:        client,
 		rt:            rt,
+		cfgMgr:        cfgMgr,
+		logger:        logger,
+		standalone:    &standaloneRunner{},
 		updateChecker: version.NewChecker(version.Version),
 	}
 }
@@ -115,6 +122,84 @@ func (b *HostBridge) SaveHostConfig(patch hostagent.ConfigPatch) (hostagent.Conf
 // ReconnectHost immediately restarts the broker WebSocket tunnel.
 func (b *HostBridge) ReconnectHost() {
 	b.client.Reconnect()
+}
+
+// StartStandalone starts the embedded standalone MCP server and switches the desktop UI to it.
+func (b *HostBridge) StartStandalone(listenAddr, publicURL string) error {
+	return b.startStandaloneServer(listenAddr, publicURL, true)
+}
+
+func (b *HostBridge) startStandaloneServer(listenAddr, publicURL string, persist bool) error {
+	listenAddr = strings.TrimSpace(listenAddr)
+	if listenAddr == "" {
+		listenAddr = "127.0.0.1:8787"
+	}
+	publicURL = strings.TrimRight(strings.TrimSpace(publicURL), "/")
+
+	res, err := b.standalone.Start(b.appCtx, b.client, standaloneOptions{
+		ListenAddr: listenAddr,
+		PublicURL:  publicURL,
+		OnLocalCode: func(code string, expiresAt time.Time) {
+			b.rt.SetLocalAuthCode(code, expiresAt)
+			b.rt.RecordNotification(protocol.DesktopNotifyPayload{
+				Title: "Sign-in code",
+				Body:  fmt.Sprintf("Enter %s in your browser to finish signing in.", code),
+				Level: "attention",
+			})
+		},
+		OnLocalCodeConsumed: func() {
+			b.rt.ClearLocalAuthCode()
+		},
+	}, b.logger)
+	if err != nil {
+		return err
+	}
+
+	if persist {
+		standaloneTrue := true
+		empty := ""
+		if _, err := b.rt.ApplyConfigPatch(hostagent.ConfigPatch{
+			BrokerURL:           &empty,
+			Standalone:          &standaloneTrue,
+			StandaloneListen:    &listenAddr,
+			StandalonePublicURL: &publicURL,
+		}); err != nil {
+			b.standalone.Stop()
+			return err
+		}
+	} else {
+		eff := b.cfgMgr.Effective()
+		b.client.UpdateConfig("", eff.HostName, eff.DefaultWorkspace, eff.WorkspaceRoots, eff.HomeDir, eff.AllowInsecureWS, "", true)
+	}
+
+	b.rt.SetStandaloneBackend(res.LocalBaseURL, res.PublicURL, res.UIToken)
+	return nil
+}
+
+// DismissLocalAuthCode clears the displayed standalone OAuth approval code banner.
+func (b *HostBridge) DismissLocalAuthCode() {
+	b.rt.ClearLocalAuthCode()
+}
+
+// Disconnect signs out of the current remote broker or standalone server and returns to the connect screen.
+func (b *HostBridge) Disconnect() error {
+	b.standalone.Stop()
+	b.rt.ClearStandaloneBackend()
+
+	empty := ""
+	standaloneFalse := false
+	if _, err := b.rt.ApplyConfigPatch(hostagent.ConfigPatch{
+		BrokerURL:  &empty,
+		Standalone: &standaloneFalse,
+	}); err != nil {
+		return err
+	}
+
+	eff := b.cfgMgr.Effective()
+	b.client.UpdateConfig("", eff.HostName, eff.DefaultWorkspace, eff.WorkspaceRoots, eff.HomeDir, eff.AllowInsecureWS, "", true)
+	b.client.ClearUIToken()
+	b.rt.SetStatus("unconfigured", "Enter the server address and pairing code to connect.")
+	return nil
 }
 
 // SyncConfigsNow pushes all watched skills & rules directories immediately.
@@ -206,7 +291,7 @@ func runDesktopUI(appCtx context.Context, appCancel context.CancelFunc, client *
 	if err != nil {
 		return fmt.Errorf("load embedded web UI: %w", err)
 	}
-	bridge := newHostBridge(appCtx, appCancel, client, rt)
+	bridge := newHostBridge(appCtx, appCancel, client, rt, cfgMgr, logger)
 	trayIcon := tetherTrayIconPNG
 	if runtime.GOOS == "windows" {
 		trayIcon = tetherTrayIconICO
@@ -247,6 +332,11 @@ func runDesktopUI(appCtx context.Context, appCancel context.CancelFunc, client *
 		}
 	}()
 
+	singleInstanceID := "tether-mcp-host-desktop-v1"
+	if version.IsDev() {
+		singleInstanceID = "tether-mcp-host-desktop-dev-v1"
+	}
+
 	err = wails.Run(&options.App{
 		Title:            "Tether",
 		Width:            1280,
@@ -261,7 +351,7 @@ func runDesktopUI(appCtx context.Context, appCancel context.CancelFunc, client *
 			Handler: rt.BrokerProxyHandler(),
 		},
 		SingleInstanceLock: &options.SingleInstanceLock{
-			UniqueId: "tether-mcp-host-desktop-v1",
+			UniqueId: singleInstanceID,
 			OnSecondInstanceLaunch: func(_ options.SecondInstanceData) {
 				logger.Info("second tether-host launch detected; focusing existing window")
 				bridge.ShowWindow()
@@ -270,6 +360,12 @@ func runDesktopUI(appCtx context.Context, appCancel context.CancelFunc, client *
 		OnStartup: func(ctx context.Context) {
 			bridge.setWailsCtx(ctx)
 			tray.Start()
+			if eff := cfgMgr.Effective(); eff.Standalone {
+				if err := bridge.startStandaloneServer(eff.StandaloneListen, eff.StandalonePublicURL, false); err != nil {
+					logger.Error("failed to start embedded standalone server on startup", "err", err)
+					rt.SetStatus("error", fmt.Sprintf("Standalone server failed: %v", err))
+				}
+			}
 			go client.Run(appCtx)
 			go rt.RunBackground(appCtx)
 		},
@@ -287,6 +383,7 @@ func runDesktopUI(appCtx context.Context, appCancel context.CancelFunc, client *
 		},
 		OnShutdown: func(_ context.Context) {
 			bridge.forceQuit.Store(true)
+			bridge.standalone.Stop()
 			appCancel()
 			tray.Stop()
 		},
@@ -435,8 +532,12 @@ func (t *trayController) UpdateStatus(snap hostagent.HostStatusSnapshot) {
 
 	label := "Offline"
 	switch snap.Status {
-	case "online":
-		label = "Connected as " + snap.HostName
+	case "online", "connected":
+		if snap.Standalone {
+			label = "Standalone (" + snap.HostName + ")"
+		} else {
+			label = "Connected as " + snap.HostName
+		}
 	case "pending":
 		label = "Waiting for approval"
 	case "starting", "connecting", "reconnecting":

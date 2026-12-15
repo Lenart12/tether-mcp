@@ -1,14 +1,34 @@
 package sandbox
 
 import (
+	"archive/tar"
+	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"image"
+	"image/color"
+	"image/png"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/docker/docker/api/types"
+	"github.com/docker/docker/api/types/container"
+	"github.com/docker/docker/client"
+	"github.com/docker/docker/pkg/stdcopy"
+
+	"github.com/Lenart12/tether-mcp/internal/fileops"
+	"github.com/Lenart12/tether-mcp/internal/media"
 	"github.com/Lenart12/tether-mcp/internal/protocol"
 	"github.com/Lenart12/tether-mcp/internal/store"
 )
@@ -52,8 +72,8 @@ func (f *fakeRuntime) Remove(_ context.Context, cid string) error {
 func (f *fakeRuntime) Snapshot(context.Context, string, string) (*protocol.WorkspaceSnapshot, error) {
 	return nil, nil
 }
-func (f *fakeRuntime) ViewFile(context.Context, string, string, protocol.ViewFileParams) (string, error) {
-	return "", nil
+func (f *fakeRuntime) ViewFile(context.Context, string, string, protocol.ViewFileParams) (string, *protocol.Image, error) {
+	return "", nil, nil
 }
 func (f *fakeRuntime) CreateFile(context.Context, string, string, protocol.CreateFileParams) (string, error) {
 	return "", nil
@@ -203,7 +223,7 @@ func TestDockerSandboxIntegration(t *testing.T) {
 		t.Fatalf("edit_file failed: err=%v out=%s", err, editOut)
 	}
 
-	viewOut, err := mgr.ViewFile(ctx, res.ContainerID, res.Workspace, protocol.ViewFileParams{
+	viewOut, _, err := mgr.ViewFile(ctx, res.ContainerID, res.Workspace, protocol.ViewFileParams{
 		Path:      "app/hello.txt",
 		StartLine: 1,
 		EndLine:   3,
@@ -394,5 +414,451 @@ func TestBuildContainerLabels(t *testing.T) {
 	}
 	if labels["tether.managed"] != "true" || labels["tether.session_id"] != "sess_1" || labels["tether.user_id"] != "u1" || labels["tether.workspace"] != "my-proj" {
 		t.Fatalf("internal labels not preserved: %+v", labels)
+	}
+}
+
+func TestClampTaskWaitAndInteractiveDelta(t *testing.T) {
+	if w, i := protocol.ClampTaskWait(0, 0); w != 0 || i != 0 {
+		t.Fatalf("ClampTaskWait(0,0) = (%v, %v)", w, i)
+	}
+	if w, i := protocol.ClampTaskWait(60000, 0); w != protocol.MaxTaskWait || i != protocol.DefaultTaskIdle {
+		t.Fatalf("ClampTaskWait(60000,0) = (%v, %v)", w, i)
+	}
+	if w, i := protocol.ClampTaskWait(200, 1000); w != 200*time.Millisecond || i != 200*time.Millisecond {
+		t.Fatalf("ClampTaskWait(200,1000) = (%v, %v)", w, i)
+	}
+
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	h := &taskHandle{
+		id:        "task_wait",
+		sessionID: "sess_wait",
+		state:     "running",
+		startedAt: time.Now().UTC(),
+		stdout:    fileops.NewRingBuffer(1024),
+		stderr:    fileops.NewRingBuffer(1024),
+		attach:    &types.HijackedResponse{Conn: c1},
+		doneCh:    make(chan struct{}),
+	}
+	_, _ = h.stdout.Write([]byte("old-output\n"))
+
+	mgr := &Manager{
+		tasks: map[string]map[string]*taskHandle{
+			"sess_wait": {"task_wait": h},
+		},
+	}
+
+	// Echo stdin to stdout asynchronously, simulating an interactive REPL.
+	go func() {
+		buf := make([]byte, 64)
+		n, err := c2.Read(buf)
+		if err == nil && n > 0 {
+			_, _ = h.stdout.Write([]byte("reply:" + string(buf[:n])))
+		}
+	}()
+
+	out, err := mgr.ManageTask(context.Background(), "u1", "cid", "/workspace", protocol.ManageTaskParams{
+		SessionID: "sess_wait",
+		Action:    "send_input",
+		TaskID:    "task_wait",
+		Input:     "ping\n",
+		WaitMs:    2000,
+		IdleMs:    60,
+	})
+	if err != nil {
+		t.Fatalf("send_input wait: %v", err)
+	}
+	var snap protocol.TaskInfo
+	if err := json.Unmarshal([]byte(out), &snap); err != nil {
+		t.Fatalf("unmarshal send_input output: %v\n%s", err, out)
+	}
+	if snap.Stdout != "reply:ping\n" || snap.State != "running" {
+		t.Fatalf("expected delta-only stdout, got %+v", snap)
+	}
+
+	// Poll with wait_ms returns immediately when task exits with final delta.
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		_, _ = h.stderr.Write([]byte("bye\n"))
+		code := 0
+		h.mu.Lock()
+		h.state = "exited"
+		h.exitCode = &code
+		h.mu.Unlock()
+		close(h.doneCh)
+	}()
+
+	pollOut, err := mgr.ManageTask(context.Background(), "u1", "cid", "/workspace", protocol.ManageTaskParams{
+		SessionID: "sess_wait",
+		Action:    "poll",
+		TaskID:    "task_wait",
+		WaitMs:    2000,
+		IdleMs:    200,
+	})
+	if err != nil {
+		t.Fatalf("poll wait: %v", err)
+	}
+	var pollSnap protocol.TaskInfo
+	if err := json.Unmarshal([]byte(pollOut), &pollSnap); err != nil {
+		t.Fatalf("unmarshal poll output: %v\n%s", err, pollOut)
+	}
+	if pollSnap.Stdout != "" || pollSnap.Stderr != "bye\n" || pollSnap.State != "exited" {
+		t.Fatalf("unexpected poll delta: %+v", pollSnap)
+	}
+}
+
+type mockDockerExec struct {
+	cmd      []string
+	workdir  string
+	exitCode int
+}
+
+type mockDockerServer struct {
+	mu       sync.Mutex
+	nextID   int
+	execs    map[string]*mockDockerExec
+	cmds     [][]string
+	uploaded map[string][]byte
+	files    map[string][]byte
+	onExec   func(cmd []string, workdir string) (stdout, stderr string, exitCode int)
+}
+
+func newMockDockerManager(t *testing.T, onExec func(cmd []string, workdir string) (string, string, int)) (*Manager, *mockDockerServer) {
+	t.Helper()
+
+	mock := &mockDockerServer{
+		execs:    make(map[string]*mockDockerExec),
+		uploaded: make(map[string][]byte),
+		files:    make(map[string][]byte),
+		onExec:   onExec,
+	}
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/exec"):
+			var req container.ExecOptions
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			mock.mu.Lock()
+			mock.nextID++
+			id := fmt.Sprintf("exec-%d", mock.nextID)
+			mock.execs[id] = &mockDockerExec{cmd: req.Cmd, workdir: req.WorkingDir}
+			mock.cmds = append(mock.cmds, req.Cmd)
+			mock.mu.Unlock()
+
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]string{"Id": id})
+
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/start"):
+			parts := strings.Split(strings.TrimSuffix(r.URL.Path, "/start"), "/")
+			id := parts[len(parts)-1]
+
+			mock.mu.Lock()
+			ex := mock.execs[id]
+			mock.mu.Unlock()
+			if ex == nil {
+				http.Error(w, "exec not found", http.StatusNotFound)
+				return
+			}
+
+			var stdout, stderr string
+			var exitCode int
+			if len(ex.cmd) >= 2 && ex.cmd[0] == "mkdir" {
+				exitCode = 0
+			} else if mock.onExec != nil {
+				stdout, stderr, exitCode = mock.onExec(ex.cmd, ex.workdir)
+			}
+
+			mock.mu.Lock()
+			ex.exitCode = exitCode
+			mock.mu.Unlock()
+
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				http.Error(w, "hijack unsupported", http.StatusInternalServerError)
+				return
+			}
+			conn, rw, err := hj.Hijack()
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+
+			_, _ = rw.WriteString("HTTP/1.1 101 UPGRADED\r\nContent-Type: application/vnd.docker.raw-stream\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n")
+			if stdout != "" {
+				sw := stdcopy.NewStdWriter(rw, stdcopy.Stdout)
+				_, _ = sw.Write([]byte(stdout))
+			}
+			if stderr != "" {
+				ew := stdcopy.NewStdWriter(rw, stdcopy.Stderr)
+				_, _ = ew.Write([]byte(stderr))
+			}
+			_ = rw.Flush()
+
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/json"):
+			parts := strings.Split(strings.TrimSuffix(r.URL.Path, "/json"), "/")
+			id := parts[len(parts)-1]
+
+			mock.mu.Lock()
+			ex := mock.execs[id]
+			code := 0
+			if ex != nil {
+				code = ex.exitCode
+			}
+			mock.mu.Unlock()
+
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ID":       id,
+				"Running":  false,
+				"ExitCode": code,
+			})
+
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/archive"):
+			reqPath := r.URL.Query().Get("path")
+			mock.mu.Lock()
+			data, ok := mock.files[reqPath]
+			mock.mu.Unlock()
+			if !ok {
+				http.Error(w, "not found", http.StatusNotFound)
+				return
+			}
+			statJSON, _ := json.Marshal(container.PathStat{
+				Name: filepath.Base(reqPath),
+				Size: int64(len(data)),
+				Mode: 0o644,
+			})
+			w.Header().Set("X-Docker-Container-Path-Stat", base64.StdEncoding.EncodeToString(statJSON))
+			w.Header().Set("Content-Type", "application/x-tar")
+			w.WriteHeader(http.StatusOK)
+			tw := tar.NewWriter(w)
+			_ = tw.WriteHeader(&tar.Header{
+				Name: filepath.Base(reqPath),
+				Mode: 0o644,
+				Size: int64(len(data)),
+			})
+			_, _ = tw.Write(data)
+			_ = tw.Close()
+
+		case r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/archive"):
+			destDir := r.URL.Query().Get("path")
+			tr := tar.NewReader(r.Body)
+			for {
+				hdr, err := tr.Next()
+				if err == io.EOF {
+					break
+				}
+				if err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				data, err := io.ReadAll(tr)
+				if err != nil {
+					http.Error(w, err.Error(), http.StatusInternalServerError)
+					return
+				}
+				mock.mu.Lock()
+				mock.uploaded[filepath.ToSlash(filepath.Join(destDir, hdr.Name))] = data
+				mock.mu.Unlock()
+			}
+			w.WriteHeader(http.StatusOK)
+
+		default:
+			http.Error(w, "unexpected docker request: "+r.Method+" "+r.URL.Path, http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(ts.Close)
+
+	cli, err := client.NewClientWithOpts(
+		client.WithHost("tcp://"+ts.Listener.Addr().String()),
+		client.WithHTTPClient(ts.Client()),
+		client.WithVersion("1.45"),
+	)
+	if err != nil {
+		t.Fatalf("new mock docker client: %v", err)
+	}
+	t.Cleanup(func() { _ = cli.Close() })
+
+	return &Manager{cli: cli, cfg: Config{DefaultWorkspace: "/workspace"}}, mock
+}
+
+func TestViewFileDocumentExtraction(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("dispatches pdf to tether-extract and slices lines", func(t *testing.T) {
+		var gotCmd []string
+		mgr, _ := newMockDockerManager(t, func(cmd []string, _ string) (string, string, int) {
+			gotCmd = append([]string(nil), cmd...)
+			return "page1 line1\npage1 line2\npage2 line3\npage2 line4\n", "", 0
+		})
+
+		out, _, err := mgr.ViewFile(ctx, "cid-1", "/workspace", protocol.ViewFileParams{
+			Path:      "docs/report.pdf",
+			StartLine: 2,
+			EndLine:   3,
+		})
+		if err != nil {
+			t.Fatalf("ViewFile pdf: %v", err)
+		}
+		wantCmd := []string{"tether-extract", "/workspace/docs/report.pdf"}
+		if !reflect.DeepEqual(gotCmd, wantCmd) {
+			t.Fatalf("cmd = %v, want %v", gotCmd, wantCmd)
+		}
+		if !strings.Contains(out, "lines 2-3 of 4") || !strings.Contains(out, "   2 | page1 line2") || !strings.Contains(out, "   3 | page2 line3") {
+			t.Fatalf("unexpected sliced pdf output:\n%s", out)
+		}
+		if strings.Contains(out, "page1 line1") || strings.Contains(out, "page2 line4") {
+			t.Fatalf("unexpected out-of-range lines in output:\n%s", out)
+		}
+	})
+
+	t.Run("dispatches docx and xlsx to tether-extract with slicing", func(t *testing.T) {
+		cases := []struct {
+			name      string
+			relPath   string
+			wantPath  string
+			extracted string
+			startLine int
+			endLine   int
+			wantSub   string
+		}{
+			{
+				name:      "docx negative start_line",
+				relPath:   "notes/spec.docx",
+				wantPath:  "/workspace/notes/spec.docx",
+				extracted: "# Title\n\nAlpha\nBeta\nGamma\n",
+				startLine: -2,
+				wantSub:   "   5 | Gamma",
+			},
+			{
+				name:      "xlsx range",
+				relPath:   "data/budget.xlsx",
+				wantPath:  "/workspace/data/budget.xlsx",
+				extracted: "## Sheet: Q1\n\n| Item | Cost |\n| --- | --- |\n| Rope | 42 |\n",
+				startLine: 3,
+				endLine:   5,
+				wantSub:   "   5 | | Rope | 42 |",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var gotCmd []string
+				mgr, _ := newMockDockerManager(t, func(cmd []string, _ string) (string, string, int) {
+					gotCmd = append([]string(nil), cmd...)
+					return tc.extracted, "", 0
+				})
+
+				out, _, err := mgr.ViewFile(ctx, "cid-1", "/workspace", protocol.ViewFileParams{
+					Path:      tc.relPath,
+					StartLine: tc.startLine,
+					EndLine:   tc.endLine,
+				})
+				if err != nil {
+					t.Fatalf("ViewFile %s: %v", tc.relPath, err)
+				}
+				wantCmd := []string{"tether-extract", tc.wantPath}
+				if !reflect.DeepEqual(gotCmd, wantCmd) {
+					t.Fatalf("cmd = %v, want %v", gotCmd, wantCmd)
+				}
+				if !strings.Contains(out, tc.wantSub) {
+					t.Fatalf("expected %q in output:\n%s", tc.wantSub, out)
+				}
+			})
+		}
+	})
+
+	t.Run("spills large extracted document output", func(t *testing.T) {
+		var large strings.Builder
+		for i := 1; i <= 300; i++ {
+			fmt.Fprintf(&large, "row-%03d %s\n", i, strings.Repeat("x", 60))
+		}
+		mgr, mock := newMockDockerManager(t, func(cmd []string, _ string) (string, string, int) {
+			return large.String(), "", 0
+		})
+
+		out, _, err := mgr.ViewFile(ctx, "cid-1", "/workspace", protocol.ViewFileParams{
+			Path:      "big.docx",
+			StartLine: 1,
+			EndLine:   300,
+		})
+		if err != nil {
+			t.Fatalf("ViewFile large docx: %v", err)
+		}
+		if !strings.Contains(out, "TRUNCATED:") || !strings.Contains(out, SpillDir) {
+			t.Fatalf("expected spilled output referencing %s, got:\n%s", SpillDir, out)
+		}
+
+		mock.mu.Lock()
+		defer mock.mu.Unlock()
+		if len(mock.uploaded) != 1 {
+			t.Fatalf("expected 1 spilled file uploaded, got %d", len(mock.uploaded))
+		}
+		for p, data := range mock.uploaded {
+			if !strings.HasPrefix(p, SpillDir+"/view-") {
+				t.Fatalf("unexpected spill path: %s", p)
+			}
+			if !strings.Contains(string(data), "row-300") {
+				t.Fatalf("spilled file missing full content")
+			}
+		}
+	})
+
+	t.Run("returns extractor stderr on non-zero exit", func(t *testing.T) {
+		mgr, _ := newMockDockerManager(t, func(_ []string, _ string) (string, string, int) {
+			return "", "Syntax Error: Couldn't read xref table\n", 1
+		})
+
+		_, _, err := mgr.ViewFile(ctx, "cid-1", "/workspace", protocol.ViewFileParams{
+			Path: "broken.pdf",
+		})
+		if err == nil || !strings.Contains(err.Error(), "Couldn't read xref table") {
+			t.Fatalf("expected stderr in error, got: %v", err)
+		}
+	})
+}
+
+func TestViewFileImage(t *testing.T) {
+	ctx := context.Background()
+
+	img := image.NewRGBA(image.Rect(0, 0, 24, 18))
+	img.Set(0, 0, color.RGBA{R: 0, G: 128, B: 255, A: 255})
+	var pngBuf bytes.Buffer
+	if err := png.Encode(&pngBuf, img); err != nil {
+		t.Fatalf("encode png: %v", err)
+	}
+	pngBytes := pngBuf.Bytes()
+
+	oversized := make([]byte, media.MaxImageBytes+2048)
+	copy(oversized, pngBytes)
+
+	mgr, mock := newMockDockerManager(t, nil)
+	mock.files["/workspace/plot.png"] = pngBytes
+	mock.files["/workspace/huge.png"] = oversized
+
+	caption, gotImg, err := mgr.ViewFile(ctx, "cid-1", "/workspace", protocol.ViewFileParams{Path: "plot.png"})
+	if err != nil {
+		t.Fatalf("ViewFile png: %v", err)
+	}
+	if gotImg == nil {
+		t.Fatalf("expected non-nil protocol.Image")
+	}
+	if gotImg.MimeType != "image/png" || gotImg.Width != 24 || gotImg.Height != 18 || gotImg.Size != int64(len(pngBytes)) {
+		t.Fatalf("unexpected image metadata: %+v", gotImg)
+	}
+	if !bytes.Equal(gotImg.Data, pngBytes) {
+		t.Fatalf("image bytes mismatch")
+	}
+	if !strings.Contains(caption, "File: /workspace/plot.png [image/png 24x18,") {
+		t.Fatalf("unexpected caption: %q", caption)
+	}
+
+	if _, _, err := mgr.ViewFile(ctx, "cid-1", "/workspace", protocol.ViewFileParams{Path: "huge.png"}); err == nil || !strings.Contains(err.Error(), "2 MiB") || !strings.Contains(err.Error(), "run_command") {
+		t.Fatalf("expected >2 MiB resize error, got: %v", err)
 	}
 }

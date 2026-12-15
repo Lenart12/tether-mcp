@@ -63,7 +63,7 @@ func sessionGuide(kind protocol.TargetKind) []string {
 		"Avoid raw URLs with a scheme (https://...) in tool arguments; the client may block them.",
 	}
 	if kind == protocol.TargetHost {
-		g = append(g, "This is the user's own computer: it is reachable only while the Tether desktop app is running there. If it goes offline, ask the user to open the app.")
+		g = append(g, "This is the user's own computer: it is reachable only while the Tether desktop app is running there. If it goes offline, ask the user to open the app. File access may be restricted to configured directories, and shell tools (run_command, manage_task) may be disabled if the user turned off shell execution on this host.")
 	} else {
 		g = append(g, "Preinstalled tools: node/npm, python3/uv/uvx, gh, git, jq, yq, rg, fd, sqlite3, pdftotext, make, and standard Linux CLI tools. Extra packages can be installed via apt-get, uv/uvx, or npm/npx; put persistent setup in .tether/setup.sh so it re-runs after idle sleep.")
 	}
@@ -299,6 +299,7 @@ func (b *Broker) BootstrapGuide(ctx context.Context, userID, sessionID string) B
 			"Background updates need a quick nudge: Gemini cannot wake up on its own when a background job finishes or you send a note from the Tether UI. Tether notifies you so you can ask Gemini to check in.",
 			"Temporary vs. saved workspaces: throwaway cloud workspaces reset after ~30 minutes of inactivity. Start a named project whenever you want files to stick around.",
 			"Your computer needs to be online: local machine access only works while the Tether desktop app is running and your computer is awake (use Keep awake 'While working' for long builds).",
+			"Host security controls: connected computers default to folder-jailed file access and may disable shell commands if the user turns off shell execution in desktop settings.",
 		},
 		OnboardingFlow: []string{
 			"Phase 1 — Welcome, Live Status & Good to Know: In plain, friendly language, briefly summarize what Tether lets the user do, report their live setup status (cloud workspaces ready, paired computers online/offline, saved projects), and share the 3-4 practical tips from limitations.",

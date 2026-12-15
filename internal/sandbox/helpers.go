@@ -3,18 +3,16 @@ package sandbox
 import (
 	"crypto/rand"
 	"encoding/hex"
-	"fmt"
 	"path"
 	"strings"
-	"unicode/utf8"
 
-	"github.com/pmezard/go-difflib/difflib"
+	"github.com/Lenart12/tether-mcp/internal/fileops"
 )
 
 const (
-	MaxInlineBytes = 10 * 1024 // 10 KiB spill threshold
+	MaxInlineBytes = fileops.MaxInlineBytes
 	SpillDir       = "/tmp/tether-spill"
-	DefaultLines   = 300
+	DefaultLines   = fileops.DefaultLines
 )
 
 // SanitizeWorkspaceName validates a named persistent sandbox workspace slug.
@@ -93,104 +91,27 @@ func ParseFrontmatter(content string) map[string]string {
 
 // FormatViewLines slices lines (1-based) and formats them with line numbers for view_file.
 func FormatViewLines(filePath, content string, startLine, endLine int) string {
-	var lines []string
-	if content != "" {
-		normalized := strings.ReplaceAll(content, "\r\n", "\n")
-		normalized = strings.TrimSuffix(normalized, "\n")
-		lines = strings.Split(normalized, "\n")
-	}
-	total := len(lines)
-	if total == 0 {
-		return fmt.Sprintf("File: %s (empty file, 0 lines)", filePath)
-	}
-
-	start := startLine
-	if start < 1 {
-		start = 1
-	}
-	if start > total {
-		return fmt.Sprintf("File: %s (requested start_line=%d exceeds %d total lines)", filePath, start, total)
-	}
-	end := endLine
-	if end <= 0 {
-		end = min(total, start+DefaultLines-1)
-	} else if end > total {
-		end = total
-	}
-	if end < start {
-		end = start
-	}
-
-	var b strings.Builder
-	fmt.Fprintf(&b, "File: %s (lines %d-%d of %d)", filePath, start, end, total)
-	if end < total {
-		fmt.Fprintf(&b, " [more lines available; pass start_line=%d]", end+1)
-	}
-	for i := start; i <= end; i++ {
-		fmt.Fprintf(&b, "\n%4d | %s", i, lines[i-1])
-	}
-	return b.String()
+	return fileops.FormatViewLines(filePath, content, startLine, endLine)
 }
 
 // ComputeUnifiedDiff generates a unified diff with 2 lines of context.
 func ComputeUnifiedDiff(filePath, original, updated string) (string, error) {
-	base := path.Base(filePath)
-	ud := difflib.UnifiedDiff{
-		A:        difflib.SplitLines(original),
-		B:        difflib.SplitLines(updated),
-		FromFile: "a/" + base,
-		ToFile:   "b/" + base,
-		Context:  2,
-	}
-	return difflib.GetUnifiedDiffString(ud)
+	return fileops.ComputeUnifiedDiff(filePath, original, updated)
 }
 
 // TrimUTF8End truncates s to at most maxBytes without splitting a multi-byte UTF-8 rune.
 func TrimUTF8End(s string, maxBytes int) string {
-	if maxBytes >= len(s) {
-		return s
-	}
-	if maxBytes <= 0 {
-		return ""
-	}
-	i := maxBytes
-	for i > 0 && !utf8.RuneStart(s[i]) {
-		i--
-	}
-	return s[:i]
+	return fileops.TrimUTF8End(s, maxBytes)
 }
 
 // TrimUTF8Tail returns the last at most maxBytes of s without splitting a multi-byte UTF-8 rune.
 func TrimUTF8Tail(s string, maxBytes int) string {
-	if maxBytes >= len(s) {
-		return s
-	}
-	if maxBytes <= 0 {
-		return ""
-	}
-	i := len(s) - maxBytes
-	for i < len(s) && !utf8.RuneStart(s[i]) {
-		i++
-	}
-	return s[i:]
-}
-
-func trimUTF8StartBytes(b []byte) []byte {
-	i := 0
-	for i < len(b) && !utf8.RuneStart(b[i]) {
-		i++
-	}
-	return b[i:]
+	return fileops.TrimUTF8Tail(s, maxBytes)
 }
 
 // FormatSpilledOutput returns a UTF-8 safe head+tail preview pointing at spillPath.
 func FormatSpilledOutput(text, spillPath string) string {
-	head := TrimUTF8End(text, MaxInlineBytes/2)
-	tail := TrimUTF8Tail(text, MaxInlineBytes/4)
-	return fmt.Sprintf(
-		"%s\n\n... [TRUNCATED: %d bytes total; full output saved to %s — use view_file to inspect] ...\n\n%s",
-		head, len(text), spillPath, tail,
-	)
+	return fileops.FormatSpilledOutput(text, spillPath)
 }
 
 func randomHex(n int) string {
