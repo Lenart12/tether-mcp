@@ -504,8 +504,8 @@ func TestClampTaskWaitAndInteractiveDelta(t *testing.T) {
 	if err := json.Unmarshal([]byte(pollOut), &pollSnap); err != nil {
 		t.Fatalf("unmarshal poll output: %v\n%s", err, pollOut)
 	}
-	if pollSnap.Stdout != "" || pollSnap.Stderr != "bye\n" || pollSnap.State != "exited" {
-		t.Fatalf("unexpected poll delta: %+v", pollSnap)
+	if !strings.Contains(pollSnap.Stdout, "old-output") || pollSnap.Stderr != "bye\n" || pollSnap.State != "exited" {
+		t.Fatalf("unexpected poll tail: %+v", pollSnap)
 	}
 }
 

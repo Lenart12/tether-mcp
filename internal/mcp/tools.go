@@ -284,7 +284,7 @@ func registeredTools() []toolDef {
 					"cwd":        map[string]any{"type": "string", "description": "Optional working directory (for start)."},
 					"input":      map[string]any{"type": "string", "description": "Text to write to task stdin (for send_input; include \\n to submit a line)."},
 					"tail_bytes": map[string]any{"type": "integer", "description": "Max bytes of stdout/stderr tail to return on poll (default 8192)."},
-					"wait_ms":    map[string]any{"type": "integer", "description": "For send_input or poll: wait up to this many ms (max 30000) for new output or exit and return only the delta."},
+					"wait_ms":    map[string]any{"type": "integer", "description": "For send_input or poll: wait up to this many ms (max 30000) for new output or exit. send_input returns only output produced after the input; poll returns the usual tail."},
 					"idle_ms":    map[string]any{"type": "integer", "description": "With wait_ms: return early once output is quiet for this many ms (default 500)."},
 				},
 			},

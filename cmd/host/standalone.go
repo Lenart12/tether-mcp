@@ -31,7 +31,11 @@ type standaloneOptions struct {
 	AllowedEmails       []string
 	OnLocalCode         func(code string, expiresAt time.Time)
 	OnLocalCodeConsumed func()
+	OnUIToken           func(token string) // renewed desktop UI token
+	OnError             func(err error)    // server stopped unexpectedly
 }
+
+const standaloneUITokenTTL = 24 * time.Hour
 
 type standaloneResult struct {
 	LocalBaseURL string
@@ -198,7 +202,7 @@ func (r *standaloneRunner) Start(parentCtx context.Context, client *hostagent.Cl
 
 	var uiTok string
 	if owner != nil {
-		uiTok, _, err = authSrv.MintHostUIToken(owner, hostID, 24*time.Hour)
+		uiTok, _, err = authSrv.MintHostUIToken(owner, hostID, standaloneUITokenTTL)
 		if err != nil {
 			brk.Hosts().CloseAll()
 			client.ResetTaskEventCallback()
@@ -248,12 +252,21 @@ func (r *standaloneRunner) Start(parentCtx context.Context, client *hostagent.Cl
 		defer r.bgWG.Done()
 		ticker := time.NewTicker(1 * time.Hour)
 		defer ticker.Stop()
+		mintedAt := time.Now()
 		for {
 			select {
 			case <-srvCtx.Done():
 				return
 			case <-ticker.C:
 				_ = st.PruneExpiredOAuth(srvCtx)
+				if owner != nil && opts.OnUIToken != nil && time.Since(mintedAt) >= standaloneUITokenTTL/2 {
+					if tok, _, mErr := authSrv.MintHostUIToken(owner, hostID, standaloneUITokenTTL); mErr == nil {
+						mintedAt = time.Now()
+						opts.OnUIToken(tok)
+					} else {
+						logger.Warn("failed to renew standalone UI token", "err", mErr)
+					}
+				}
 			}
 		}
 	}()
@@ -271,6 +284,9 @@ func (r *standaloneRunner) Start(parentCtx context.Context, client *hostagent.Cl
 		)
 		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
+			if opts.OnError != nil {
+				opts.OnError(err)
+			}
 		}
 	}()
 

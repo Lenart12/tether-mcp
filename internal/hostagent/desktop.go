@@ -205,6 +205,15 @@ func (r *DesktopRuntime) SetStandaloneBackend(localBaseURL, publicWebURL, uiToke
 	r.emitStatus()
 }
 
+// SetStandaloneUIToken swaps in a renewed UI token for the running standalone backend.
+func (r *DesktopRuntime) SetStandaloneUIToken(uiToken string) {
+	r.mu.Lock()
+	if r.standaloneActive {
+		r.standaloneUIToken = strings.TrimSpace(uiToken)
+	}
+	r.mu.Unlock()
+}
+
 // ClearStandaloneBackend disables standalone routing and restores remote broker routing.
 func (r *DesktopRuntime) ClearStandaloneBackend() {
 	r.mu.Lock()

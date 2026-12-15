@@ -459,14 +459,11 @@ func (m *Manager) taskPoll(ctx context.Context, containerID string, p protocol.M
 	if err != nil {
 		return "", err
 	}
+	// Poll waits for activity but returns the usual tail, so output produced
+	// between calls (or before the task exited) isn't dropped.
 	if p.WaitMs > 0 {
-		outOffset := h.stdout.Total()
-		errOffset := h.stderr.Total()
 		wait, idle := protocol.ClampTaskWait(p.WaitMs, p.IdleMs)
-		waitForTaskOutput(ctx, h, outOffset+errOffset, wait, idle)
-		snap := h.snapshotSince(outOffset, errOffset)
-		b, _ := json.MarshalIndent(snap, "", "  ")
-		return m.spillIfLarge(ctx, containerID, string(b), "task-"+h.id)
+		waitForTaskOutput(ctx, h, h.stdout.Total()+h.stderr.Total(), wait, idle)
 	}
 	tailBytes := p.TailBytes
 	if tailBytes <= 0 {

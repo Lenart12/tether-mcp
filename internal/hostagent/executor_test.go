@@ -848,3 +848,36 @@ func TestHostViewFileImage(t *testing.T) {
 		t.Fatalf("expected >2 MiB resize error, got: %v", err)
 	}
 }
+
+func TestHostStopTaskWithBlockedStdin(t *testing.T) {
+	ws := t.TempDir()
+	ctx := context.Background()
+	exec := NewExecutor(nil)
+	t.Cleanup(exec.StopAllTasks)
+
+	startRaw, err := exec.manageTask(ctx, "sess_block", ws, protocol.ManageTaskParams{Action: "start", Command: "sleep 30"})
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	var started protocol.TaskInfo
+	if err := json.Unmarshal([]byte(startRaw), &started); err != nil {
+		t.Fatal(err)
+	}
+
+	// More than a pipe buffer to a process that never reads stdin blocks the write.
+	go func() {
+		_, _ = exec.manageTask(ctx, "sess_block", ws, protocol.ManageTaskParams{Action: "send_input", TaskID: started.ID, Input: strings.Repeat("x", 1<<20)})
+	}()
+	time.Sleep(200 * time.Millisecond)
+
+	done := make(chan struct{})
+	go func() {
+		_, _ = exec.manageTask(ctx, "sess_block", ws, protocol.ManageTaskParams{Action: "stop", TaskID: started.ID})
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("stop hung behind a blocked send_input")
+	}
+}

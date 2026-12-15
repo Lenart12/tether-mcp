@@ -137,7 +137,9 @@ func (lt *localTask) stopProcess(suppressExit bool) {
 	alreadyReaped := lt.reaped
 	lt.mu.Unlock()
 
-	lt.closeStdin()
+	// Close stdin only after signalling: a send_input blocked on a full pipe holds stdinMu
+	// until the process dies and the write fails.
+	defer lt.closeStdin()
 
 	if alreadyReaped {
 		return
@@ -705,6 +707,32 @@ func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
 	return nil
 }
 
+func copyToTempFile(f *os.File, displayPath string) (string, error) {
+	info, err := f.Stat()
+	if err != nil {
+		return "", err
+	}
+	if info.IsDir() {
+		return "", fmt.Errorf("not a file (is a directory): %s", displayPath)
+	}
+	if info.Size() > fileops.MaxReadBytes {
+		return "", fmt.Errorf("file %s is %d bytes, over the %d-byte limit for document extraction", displayPath, info.Size(), fileops.MaxReadBytes)
+	}
+	tmp, err := os.CreateTemp("", "tether-extract-*"+filepath.Ext(displayPath))
+	if err != nil {
+		return "", err
+	}
+	_, err = io.Copy(tmp, io.LimitReader(f, fileops.MaxReadBytes))
+	if cErr := tmp.Close(); err == nil {
+		err = cErr
+	}
+	if err != nil {
+		_ = os.Remove(tmp.Name())
+		return "", err
+	}
+	return tmp.Name(), nil
+}
+
 func (e *Executor) extractDocument(ctx context.Context, full string) (string, error) {
 	e.mu.Lock()
 	fn := e.extractFunc
@@ -836,19 +864,23 @@ func (e *Executor) viewFileContext(ctx context.Context, ws string, p protocol.Vi
 				return "", nil, oErr
 			}
 			f, fErr := root.Open(rel)
+			_ = root.Close()
 			if fErr != nil {
-				_ = root.Close()
 				return "", nil, fErr
 			}
-			info, sErr := f.Stat()
+			// The extractor subprocess reads by path, so hand it a private copy made through
+			// the jailed handle; otherwise a symlink swapped in after this check would be followed.
+			tmpPath, cErr := copyToTempFile(f, full)
 			_ = f.Close()
-			_ = root.Close()
-			if sErr != nil {
-				return "", nil, sErr
+			if cErr != nil {
+				return "", nil, cErr
 			}
-			if info.IsDir() {
-				return "", nil, fmt.Errorf("not a file (is a directory): %s", full)
+			defer os.Remove(tmpPath)
+			text, exErr := e.extractDocument(ctx, tmpPath)
+			if exErr != nil {
+				return "", nil, exErr
 			}
+			return e.spillIfLarge(fileops.FormatViewLines(full, text, p.StartLine, p.EndLine), "view"), nil, nil
 		} else {
 			info, sErr := os.Stat(full)
 			if sErr != nil {
@@ -1626,14 +1658,11 @@ func (e *Executor) manageTask(ctx context.Context, sessionID, ws string, p proto
 		if err != nil {
 			return "", err
 		}
+		// Poll waits for activity but returns the usual tail, so output produced
+		// between calls (or before the task exited) isn't dropped.
 		if p.WaitMs > 0 {
-			outOffset := lt.stdout.Total()
-			errOffset := lt.stderr.Total()
 			wait, idle := protocol.ClampTaskWait(p.WaitMs, p.IdleMs)
-			waitForLocalTaskOutput(ctx, lt, outOffset+errOffset, wait, idle)
-			snap := lt.snapshotSince(outOffset, errOffset)
-			raw, _ := json.MarshalIndent(snap, "", "  ")
-			return e.spillIfLarge(string(raw), "task-"+lt.info.ID), nil
+			waitForLocalTaskOutput(ctx, lt, lt.stdout.Total()+lt.stderr.Total(), wait, idle)
 		}
 		snap := lt.snapshot(tailCap)
 		raw, _ := json.MarshalIndent(snap, "", "  ")

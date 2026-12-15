@@ -150,6 +150,12 @@ func (b *HostBridge) startStandaloneServer(listenAddr, publicURL string, persist
 		OnLocalCodeConsumed: func() {
 			b.rt.ClearLocalAuthCode()
 		},
+		OnUIToken: b.rt.SetStandaloneUIToken,
+		OnError: func(err error) {
+			b.logger.Error("standalone server stopped", "err", err)
+			b.rt.ClearStandaloneBackend()
+			b.rt.SetStatus("error", "Standalone server stopped: "+err.Error())
+		},
 	}, b.logger)
 	if err != nil {
 		return err

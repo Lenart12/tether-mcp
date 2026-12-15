@@ -60,7 +60,11 @@ type Broker struct {
 	wakeMu       sync.Mutex
 	runningMu    sync.Mutex
 	runningCalls map[string]map[string]protocol.ToolCallLog // sessionID -> callID -> log
+	inputMu      sync.Mutex
+	partialInput map[string]string // sessionID+"\x00"+taskID -> stdin sent since the last newline
 }
+
+const maxPartialInput = 4096
 
 const defaultApprovalWaitTimeout = 20 * time.Second
 
@@ -830,7 +834,7 @@ func (b *Broker) ReadSkill(ctx context.Context, userID string, p protocol.ReadSk
 	return out, err
 }
 
-func (b *Broker) ManageTask(ctx context.Context, userID string, p protocol.ManageTaskParams) (string, error) {
+func (b *Broker) ManageTask(ctx context.Context, userID string, p protocol.ManageTaskParams) (out string, err error) {
 	sess, err := b.requireActiveSession(ctx, userID, p.SessionID)
 	if err != nil {
 		return "", err
@@ -845,9 +849,33 @@ func (b *Broker) ManageTask(ctx context.Context, userID string, p protocol.Manag
 			return "", err
 		}
 	case "send_input":
-		if err := b.checkCommandApproval(ctx, userID, sess, sess.Workspace, p.Input); err != nil {
+		// Check the unfinished line plus this chunk so a command can't be split across calls.
+		inputKey := sess.ID + "\x00" + p.TaskID
+		b.inputMu.Lock()
+		line := b.partialInput[inputKey] + p.Input
+		b.inputMu.Unlock()
+		if err := b.checkCommandApproval(ctx, userID, sess, sess.Workspace, line); err != nil {
 			return "", err
 		}
+		defer func() {
+			if err != nil {
+				return
+			}
+			rest := line[strings.LastIndexByte(line, '\n')+1:]
+			if len(rest) > maxPartialInput {
+				rest = rest[len(rest)-maxPartialInput:]
+			}
+			b.inputMu.Lock()
+			defer b.inputMu.Unlock()
+			if rest == "" {
+				delete(b.partialInput, inputKey)
+				return
+			}
+			if b.partialInput == nil {
+				b.partialInput = make(map[string]string)
+			}
+			b.partialInput[inputKey] = rest
+		}()
 	}
 	switch sess.TargetKind {
 	case protocol.TargetSandbox:

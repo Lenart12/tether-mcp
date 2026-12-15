@@ -419,3 +419,35 @@ func TestApprovalsAPICSRFAndCrossUserIsolation(t *testing.T) {
 		t.Fatal("timed out waiting for approval_resolved SSE event")
 	}
 }
+
+func TestManageTaskSendInputSplitCommandBlocked(t *testing.T) {
+	b, _, u1, _, sessID := newApprovalTestBroker(t, 50*time.Millisecond)
+	send := func(input string) error {
+		_, err := b.ManageTask(context.Background(), u1.ID, protocol.ManageTaskParams{
+			SessionID: sessID,
+			Action:    "send_input",
+			TaskID:    "task_1",
+			Input:     input,
+		})
+		return err
+	}
+
+	if err := send("rm -rf "); err != nil {
+		t.Fatalf("first chunk: %v", err)
+	}
+	if err := send("~\n"); err == nil || !strings.Contains(err.Error(), "requires approval") {
+		t.Fatalf("expected split command to require approval, got %v", err)
+	}
+	pending := b.Approvals().ListPending(u1.ID)
+	if len(pending) != 1 || pending[0].Command != "rm -rf ~\n" {
+		t.Fatalf("expected reassembled command in approval, got %+v", pending)
+	}
+
+	// Finishing the line clears the buffer, so a later "~" stands alone.
+	if err := send("echo hi\n"); err != nil {
+		t.Fatalf("harmless line: %v", err)
+	}
+	if err := send("~\n"); err != nil {
+		t.Fatalf("buffer not cleared after newline: %v", err)
+	}
+}
