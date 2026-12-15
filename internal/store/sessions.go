@@ -274,7 +274,11 @@ func (s *Store) SetSessionTitle(ctx context.Context, sessionID, title string) er
 }
 
 // WakeSession points a sleeping session at its new container and marks it active again.
-func (s *Store) WakeSession(ctx context.Context, sessionID, containerID string, at time.Time) error {
+func (s *Store) WakeSession(ctx context.Context, sessionID, containerID, image string, at time.Time) error {
+	if image != "" {
+		_, err := s.db.ExecContext(ctx, `UPDATE sessions SET container_id = ?, image = ?, state = 'active', last_active_at = ? WHERE id = ?`, containerID, image, at.UTC().Unix(), sessionID)
+		return err
+	}
 	_, err := s.db.ExecContext(ctx, `UPDATE sessions SET container_id = ?, state = 'active', last_active_at = ? WHERE id = ?`, containerID, at.UTC().Unix(), sessionID)
 	return err
 }

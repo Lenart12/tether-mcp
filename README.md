@@ -63,7 +63,6 @@ Edit `.env` and set at minimum:
 Using prebuilt images from GitHub Container Registry:
 
 ```bash
-docker pull ghcr.io/lenart12/tether-sandbox:latest
 docker compose -f deploy/docker-compose.yml --env-file .env pull
 docker compose -f deploy/docker-compose.yml --env-file .env up -d
 ```
@@ -148,7 +147,8 @@ Download the latest release for your OS from [GitHub Releases](https://github.co
 | `TETHER_GOOGLE_CLIENT_SECRET` | *(empty)* | Google OIDC client secret |
 | `TETHER_ALLOWED_EMAILS` | *(empty)* | Comma-separated allowed Google emails |
 | `TETHER_OAUTH_ALLOWED_REDIRECT_HOSTS` | *(empty)* | Optional allowlist for OAuth DCR redirect hosts |
-| `TETHER_SANDBOX_IMAGE` | `tether-sandbox:latest` | Default Docker image for cloud sandboxes |
+| `TETHER_SANDBOX_LABELS` | *(empty)* | Comma-separated Docker labels for sandbox containers (`key=value` or `key`) |
+| `TETHER_SANDBOX_IMAGE` | *auto* | Override sandbox image (matches broker version by default) |
 | `TETHER_SANDBOX_DEFAULT_WORKSPACE` | `/workspace` | Default working directory inside sandboxes |
 | `TETHER_SANDBOX_IDLE_TTL` | `30m` | Idle timeout before sandboxes sleep/reap |
 | `TETHER_SANDBOX_REAPER_INTERVAL` | `30s` | Interval for checking idle sandboxes |

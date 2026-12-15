@@ -18,6 +18,18 @@ func String() string {
 	return fmt.Sprintf("%s (commit %s, built %s)", Version, Commit, Date)
 }
 
+// DefaultSandboxImage returns the sandbox image matching this broker build.
+func DefaultSandboxImage() string {
+	return defaultSandboxImageFor(Version)
+}
+
+func defaultSandboxImageFor(raw string) string {
+	if isDevVersion(raw) {
+		return "tether-sandbox:latest"
+	}
+	return "ghcr.io/lenart12/tether-sandbox:" + strings.TrimPrefix(strings.TrimSpace(raw), "v")
+}
+
 // IsDev reports whether the current binary is a development build rather than a tagged release.
 func IsDev() bool {
 	return isDevVersion(Version)

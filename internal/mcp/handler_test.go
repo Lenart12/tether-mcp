@@ -369,7 +369,7 @@ func TestRunCommandRunningIndicatorDelay(t *testing.T) {
 	b := broker.New(st, rt, broker.Config{DefaultWorkspace: "/workspace", IdleTTL: 30 * time.Minute})
 	mcpHandler := authSrv.RequireAuth(NewHandler(b, authSrv.PublicURL()))
 
-	initRes, err := b.InitWorkspace(ctx, u, "sandbox", "", "", "Test running", "")
+	initRes, err := b.InitWorkspace(ctx, u, "sandbox", "", "Test running", "")
 	if err != nil {
 		t.Fatalf("init_workspace: %v", err)
 	}

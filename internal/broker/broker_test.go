@@ -26,10 +26,7 @@ func (m *mockSandbox) Spawn(_ context.Context, opts sandbox.SpawnOptions) (*sand
 	if ws == "" {
 		ws = "/workspace"
 	}
-	img := opts.Image
-	if img == "" {
-		img = "tether-sandbox:latest"
-	}
+	img := "tether-sandbox:latest"
 	if name, ok := sandbox.SanitizeWorkspaceName(opts.Workspace); ok {
 		return &sandbox.SpawnResult{ContainerID: "cid-" + opts.SessionID, Image: img, Workspace: "/workspace", WorkspaceName: name, Persistent: true}, nil
 	}
@@ -104,13 +101,13 @@ func TestBrokerDiscoveryHardGateAndIsolation(t *testing.T) {
 	b := New(st, ms, Config{DefaultWorkspace: "/workspace", IdleTTL: 30 * time.Minute})
 
 	// 1. Discovery mode lists sandbox + u1's paired host
-	res, err := b.InitWorkspace(ctx, u1, "", "", "", "Test task", "")
+	res, err := b.InitWorkspace(ctx, u1, "", "", "Test task", "")
 	if err != nil || res.Discovery == nil || len(res.Discovery.Targets) != 2 {
 		t.Fatalf("unexpected discovery: %+v err=%v", res, err)
 	}
 
 	// 2. Offline host target returns TargetUnavailableError WITH live target list
-	_, err = b.InitWorkspace(ctx, u1, "alice-desktop", "", "", "Test task", "")
+	_, err = b.InitWorkspace(ctx, u1, "alice-desktop", "", "Test task", "")
 	var targetErr *TargetUnavailableError
 	if !errors.As(err, &targetErr) || len(targetErr.Targets) != 2 {
 		t.Fatalf("expected TargetUnavailableError with 2 targets, got %v", err)
@@ -122,7 +119,7 @@ func TestBrokerDiscoveryHardGateAndIsolation(t *testing.T) {
 	}
 
 	// 4. Allocate sandbox session for u1 (inherits default_config_host_id)
-	res, err = b.InitWorkspace(ctx, u1, "sandbox", "/workspace", "", "Test task", "")
+	res, err = b.InitWorkspace(ctx, u1, "sandbox", "/workspace", "Test task", "")
 	if err != nil || res.Snapshot == nil || res.Snapshot.SessionID == "" {
 		t.Fatalf("expected valid snapshot, got %+v err=%v", res, err)
 	}
@@ -163,7 +160,7 @@ func TestBrokerEventsIdleAlertAndHandoff(t *testing.T) {
 	u1, _ := st.UpsertUserByGoogleSub(ctx, store.User{ID: "u1", GoogleSub: "s1", Email: "u1@test"})
 	b := New(st, &mockSandbox{}, Config{DefaultWorkspace: "/workspace", IdleTTL: 30 * time.Minute})
 
-	res, err := b.InitWorkspace(ctx, u1, "sandbox", "/workspace", "", "Test task", "")
+	res, err := b.InitWorkspace(ctx, u1, "sandbox", "/workspace", "Test task", "")
 	if err != nil {
 		t.Fatalf("init: %v", err)
 	}
@@ -306,7 +303,7 @@ func TestHandoffParentSessionLinkAndBootstrapGuide(t *testing.T) {
 	u1, _ := st.UpsertUserByGoogleSub(ctx, store.User{ID: "u1", GoogleSub: "s1", Email: "u1@test"})
 	b := New(st, &mockSandbox{}, Config{DefaultWorkspace: "/workspace", IdleTTL: 30 * time.Minute})
 
-	parentRes, err := b.InitWorkspace(ctx, u1, "sandbox", "/workspace", "", "Test task", "")
+	parentRes, err := b.InitWorkspace(ctx, u1, "sandbox", "/workspace", "Test task", "")
 	if err != nil || parentRes.Snapshot == nil {
 		t.Fatalf("init parent: %v", err)
 	}
@@ -325,7 +322,7 @@ func TestHandoffParentSessionLinkAndBootstrapGuide(t *testing.T) {
 		t.Fatalf("expected init_workspace to return the session guide")
 	}
 
-	childRes, err := b.InitWorkspace(ctx, u1, "", "", "", "", card.ID)
+	childRes, err := b.InitWorkspace(ctx, u1, "", "", "", card.ID)
 	if err != nil || childRes.Snapshot == nil {
 		t.Fatalf("claim handoff: %v", err)
 	}
@@ -375,10 +372,10 @@ func TestSessionTitleRequired(t *testing.T) {
 	u1, _ := st.UpsertUserByGoogleSub(ctx, store.User{ID: "u1", GoogleSub: "s1", Email: "u1@test"})
 	b := New(st, &mockSandbox{}, Config{DefaultWorkspace: "/workspace", IdleTTL: 30 * time.Minute})
 
-	if _, err := b.InitWorkspace(ctx, u1, "sandbox", "", "", "  ", ""); err == nil || !strings.Contains(err.Error(), "title is required") {
+	if _, err := b.InitWorkspace(ctx, u1, "sandbox", "", "  ", ""); err == nil || !strings.Contains(err.Error(), "title is required") {
 		t.Fatalf("expected title error, got %v", err)
 	}
-	res, err := b.InitWorkspace(ctx, u1, "sandbox", "", "", "Fix login redirect", "")
+	res, err := b.InitWorkspace(ctx, u1, "sandbox", "", "Fix login redirect", "")
 	if err != nil {
 		t.Fatalf("init: %v", err)
 	}
@@ -399,7 +396,7 @@ func TestSubtaskHandoffResponse(t *testing.T) {
 	rt := &mockSandbox{}
 	b := New(st, rt, Config{DefaultWorkspace: "/workspace", IdleTTL: 30 * time.Minute})
 
-	parentRes, _ := b.InitWorkspace(ctx, u1, "sandbox", "", "", "Parent", "")
+	parentRes, _ := b.InitWorkspace(ctx, u1, "sandbox", "", "Parent", "")
 	parentID := parentRes.Snapshot.SessionID
 	card, err := b.CreateHandoff(ctx, u1.ID, protocol.CreateHandoffParams{
 		SessionID: parentID, Title: "Write tests", Summary: "s", Instructions: "Add tests.", ExpectResponse: true,
@@ -408,7 +405,7 @@ func TestSubtaskHandoffResponse(t *testing.T) {
 		t.Fatalf("create handoff: %v", err)
 	}
 
-	childRes, err := b.InitWorkspace(ctx, u1, "", "", "", "", card.ID)
+	childRes, err := b.InitWorkspace(ctx, u1, "", "", "", card.ID)
 	if err != nil {
 		t.Fatalf("claim: %v", err)
 	}
@@ -422,7 +419,7 @@ func TestSubtaskHandoffResponse(t *testing.T) {
 		t.Fatalf("expected child to share the parent's container: %q vs %q", child.ContainerID, parent.ContainerID)
 	}
 	// Pasting the prompt again moves the handoff to the new chat and ends the first claimer.
-	again, err := b.InitWorkspace(ctx, u1, "", "", "", "", card.ID)
+	again, err := b.InitWorkspace(ctx, u1, "", "", "", card.ID)
 	if err != nil {
 		t.Fatalf("re-claim: %v", err)
 	}
@@ -448,7 +445,7 @@ func TestSubtaskHandoffResponse(t *testing.T) {
 	if len(pending) != 1 || pending[0].Kind != "handoff_response" || pending[0].Body != "All tests pass." {
 		t.Fatalf("expected handoff_response event on parent, got %+v", pending)
 	}
-	if _, err := b.InitWorkspace(ctx, u1, "", "", "", "", card.ID); err == nil {
+	if _, err := b.InitWorkspace(ctx, u1, "", "", "", card.ID); err == nil {
 		t.Fatalf("expected claim of an answered handoff to fail")
 	}
 }
@@ -479,7 +476,7 @@ func TestSandboxSleepWakeAndExpiry(t *testing.T) {
 	rt := &mockSandbox{}
 	b := New(st, rt, Config{DefaultWorkspace: "/workspace", IdleTTL: 30 * time.Minute})
 
-	res, err := b.InitWorkspace(ctx, u1, "sandbox", "", "", "Fix login redirect", "")
+	res, err := b.InitWorkspace(ctx, u1, "sandbox", "", "Fix login redirect", "")
 	if err != nil {
 		t.Fatalf("init: %v", err)
 	}

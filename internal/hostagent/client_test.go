@@ -220,7 +220,7 @@ reuseOK:
 	}
 
 	// 3. Discovery lists host target + discovered workspace; init_workspace allocates a host session.
-	initRes, err := brk.InitWorkspace(ctx, user, hostID, "", "", "Test task", "")
+	initRes, err := brk.InitWorkspace(ctx, user, hostID, "", "Test task", "")
 	if err != nil || initRes.Snapshot == nil || initRes.Snapshot.SessionID == "" {
 		t.Fatalf("init_workspace on host failed: res=%+v err=%v", initRes, err)
 	}

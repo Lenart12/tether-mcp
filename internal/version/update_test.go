@@ -52,6 +52,25 @@ func TestIsDevVersion(t *testing.T) {
 	}
 }
 
+func TestDefaultSandboxImageFor(t *testing.T) {
+	cases := []struct {
+		v    string
+		want string
+	}{
+		{"v0.1.4", "ghcr.io/lenart12/tether-sandbox:0.1.4"},
+		{"v1.2.3-rc.1", "ghcr.io/lenart12/tether-sandbox:1.2.3-rc.1"},
+		{"dev", "tether-sandbox:latest"},
+		{"", "tether-sandbox:latest"},
+		{"v0.1.4-2-gabcdef", "tether-sandbox:latest"},
+		{"v0.1.4-dirty", "tether-sandbox:latest"},
+	}
+	for _, tc := range cases {
+		if got := defaultSandboxImageFor(tc.v); got != tc.want {
+			t.Errorf("defaultSandboxImageFor(%q) = %q, want %q", tc.v, got, tc.want)
+		}
+	}
+}
+
 func TestCheckerCachingAndETag(t *testing.T) {
 	var hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

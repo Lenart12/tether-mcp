@@ -218,14 +218,14 @@ const maxSessionTitleRunes = 60
 
 // InitWorkspace implements the un-gated bootstrap tool: discovery mode, session allocation,
 // or claiming a handoff (which inherits the parent's machine and workspace).
-func (b *Broker) InitWorkspace(ctx context.Context, user *store.User, target, workspace, image, title, handoffID string) (*InitWorkspaceResult, error) {
+func (b *Broker) InitWorkspace(ctx context.Context, user *store.User, target, workspace, title, handoffID string) (*InitWorkspaceResult, error) {
 	title = strings.TrimSpace(title)
 	handoffID = strings.TrimSpace(handoffID)
 	if handoffID == "" {
 		if strings.TrimSpace(target) != "" && title == "" {
 			return nil, errors.New(`title is required when starting a session: pass a short task title (3-6 words), e.g. title="Fix login redirect"`)
 		}
-		return b.allocateSession(ctx, user, target, workspace, image, truncateRunes(title, maxSessionTitleRunes), "", nil)
+		return b.allocateSession(ctx, user, target, workspace, truncateRunes(title, maxSessionTitleRunes), "", nil)
 	}
 
 	hof, err := b.store.GetHandoffForUser(ctx, user.ID, handoffID)
@@ -259,7 +259,7 @@ func (b *Broker) InitWorkspace(ctx context.Context, user *store.User, target, wo
 	if title == "" {
 		title = hof.Title
 	}
-	res, err := b.allocateSession(ctx, user, target, workspace, image, truncateRunes(title, maxSessionTitleRunes), parent.ID, shared)
+	res, err := b.allocateSession(ctx, user, target, workspace, truncateRunes(title, maxSessionTitleRunes), parent.ID, shared)
 	if err != nil {
 		return nil, err
 	}
@@ -291,7 +291,7 @@ func (b *Broker) InitWorkspace(ctx context.Context, user *store.User, target, wo
 	return res, nil
 }
 
-func (b *Broker) allocateSession(ctx context.Context, user *store.User, target, workspace, image, title, parentSessionID string, shared *protocol.SessionInfo) (*InitWorkspaceResult, error) {
+func (b *Broker) allocateSession(ctx context.Context, user *store.User, target, workspace, title, parentSessionID string, shared *protocol.SessionInfo) (*InitWorkspaceResult, error) {
 	target = strings.TrimSpace(target)
 	targets, err := b.ListTargets(ctx, user.ID)
 	if err != nil {
@@ -341,11 +341,11 @@ func (b *Broker) allocateSession(ctx context.Context, user *store.User, target, 
 			spawned, err = b.sandbox.Spawn(ctx, sandbox.SpawnOptions{
 				SessionID:           sessionID,
 				UserID:              user.ID,
-				Image:               strings.TrimSpace(image),
 				Workspace:           strings.TrimSpace(workspace),
 				DefaultConfigHostID: user.DefaultConfigHostID,
 			})
 			if err != nil {
+				slog.Error("failed to spawn sandbox", "session_id", sessionID, "user_id", user.ID, "workspace", workspace, "err", err)
 				return nil, fmt.Errorf("spawn sandbox: %w", err)
 			}
 		}
@@ -560,6 +560,7 @@ func (b *Broker) wakeSession(ctx context.Context, userID, sessionID string) (*pr
 		return nil, errors.New("sandbox runtime is not available on this broker")
 	}
 	containerID := sess.ContainerID
+	image := sess.Image
 	fresh := true
 	if n, err := b.store.CountOtherActiveSessionsOnContainer(ctx, containerID, sess.ID); err == nil && n > 0 && containerID != "" {
 		fresh = false
@@ -571,20 +572,21 @@ func (b *Broker) wakeSession(ctx context.Context, userID, sessionID string) (*pr
 		spawned, err := b.sandbox.Spawn(ctx, sandbox.SpawnOptions{
 			SessionID:           sess.ID,
 			UserID:              userID,
-			Image:               sess.Image,
 			Workspace:           sess.WorkspaceName,
 			DefaultConfigHostID: user.DefaultConfigHostID,
 		})
 		if err != nil {
+			slog.Error("failed to wake sandbox", "session_id", sess.ID, "user_id", userID, "workspace", sess.WorkspaceName, "err", err)
 			return nil, fmt.Errorf("wake sandbox: %w", err)
 		}
 		containerID = spawned.ContainerID
+		image = spawned.Image
 	}
 	now := time.Now().UTC()
-	if err := b.store.WakeSession(ctx, sess.ID, containerID, now); err != nil {
+	if err := b.store.WakeSession(ctx, sess.ID, containerID, image, now); err != nil {
 		return nil, err
 	}
-	sess.ContainerID, sess.State, sess.LastActiveAt = containerID, "active", now
+	sess.ContainerID, sess.Image, sess.State, sess.LastActiveAt = containerID, image, "active", now
 	b.events.Publish(userID, protocol.UIStreamEvent{Type: "session_updated", SessionID: sess.ID, Payload: *sess, Timestamp: now})
 	note := "The sandbox was asleep and has restarted: files in /workspace are unchanged, but installed system packages, files outside /workspace, and background processes were reset."
 	if fresh {

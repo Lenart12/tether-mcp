@@ -14,13 +14,16 @@ import (
 	"sync"
 	"time"
 
+	"github.com/containerd/errdefs"
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/filters"
+	"github.com/docker/docker/api/types/image"
 	"github.com/docker/docker/api/types/mount"
 	"github.com/docker/docker/client"
 	"github.com/docker/docker/pkg/stdcopy"
 
 	"github.com/Lenart12/tether-mcp/internal/protocol"
+	"github.com/Lenart12/tether-mcp/internal/version"
 )
 
 // Config controls ephemeral Docker sandbox containers.
@@ -36,13 +39,14 @@ type Config struct {
 	// HostDataDir is the host path corresponding to DataDir when broker itself runs inside Docker.
 	// Defaults to DataDir if empty.
 	HostDataDir string
+	// CustomLabels are extra Docker labels applied to sandbox containers.
+	CustomLabels map[string]string
 }
 
 // SpawnOptions configures a single ephemeral sandbox container.
 type SpawnOptions struct {
 	SessionID           string
 	UserID              string
-	Image               string
 	Workspace           string
 	DefaultConfigHostID string
 }
@@ -72,19 +76,26 @@ type Runtime interface {
 	SetTaskEventHandler(h TaskEventHandler)
 }
 
+type pullFlight struct {
+	done chan struct{}
+	err  error
+}
+
 // Manager manages ephemeral Docker containers via the Docker Engine API.
 type Manager struct {
 	cli         *client.Client
 	cfg         Config
 	tasksMu     sync.Mutex
 	tasks       map[string]map[string]*taskHandle // sessionID -> taskID -> handle
+	pullMu      sync.Mutex
+	pulls       map[string]*pullFlight // image -> in-flight pull
 	onTaskEvent TaskEventHandler
 }
 
 // NewManager connects to the local Docker daemon using environment defaults.
 func NewManager(cfg Config) (*Manager, error) {
 	if cfg.DefaultImage == "" {
-		cfg.DefaultImage = "tether-sandbox:latest"
+		cfg.DefaultImage = version.DefaultSandboxImage()
 	}
 	if cfg.DefaultWorkspace == "" {
 		cfg.DefaultWorkspace = "/workspace"
@@ -113,7 +124,108 @@ func NewManager(cfg Config) (*Manager, error) {
 		cli:   cli,
 		cfg:   cfg,
 		tasks: make(map[string]map[string]*taskHandle),
+		pulls: make(map[string]*pullFlight),
 	}, nil
+}
+
+// ParseLabels parses comma-separated Docker container labels (key=value or bare key).
+func ParseLabels(raw string) (map[string]string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	out := make(map[string]string)
+	for _, part := range strings.Split(raw, ",") {
+		entry := strings.TrimSpace(part)
+		if entry == "" {
+			continue
+		}
+		key, val, hasEq := strings.Cut(entry, "=")
+		key = strings.TrimSpace(key)
+		if key == "" {
+			return nil, fmt.Errorf("invalid label %q: empty key", entry)
+		}
+		if strings.HasPrefix(key, "tether.") {
+			return nil, fmt.Errorf("invalid label %q: tether.* labels are reserved", entry)
+		}
+		if hasEq {
+			val = strings.TrimSpace(val)
+		}
+		out[key] = val
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
+}
+
+func buildContainerLabels(custom map[string]string, opts SpawnOptions, wsName string) map[string]string {
+	labels := make(map[string]string, len(custom)+4)
+	for k, v := range custom {
+		if k == "" || strings.HasPrefix(k, "tether.") {
+			continue
+		}
+		labels[k] = v
+	}
+	labels["tether.managed"] = "true"
+	labels["tether.session_id"] = opts.SessionID
+	labels["tether.user_id"] = opts.UserID
+	if wsName != "" {
+		labels["tether.workspace"] = wsName
+	}
+	return labels
+}
+
+// EnsureImage verifies that img exists locally in Docker and pulls it if missing.
+// Concurrent callers for the same image share a single in-flight pull.
+func (m *Manager) EnsureImage(ctx context.Context, img string) (bool, error) {
+	img = strings.TrimSpace(img)
+	if img == "" {
+		img = m.cfg.DefaultImage
+	}
+	if _, err := m.cli.ImageInspect(ctx, img); err == nil {
+		return false, nil
+	} else if !errdefs.IsNotFound(err) {
+		return false, fmt.Errorf("inspect sandbox image %s: %w", img, err)
+	}
+
+	m.pullMu.Lock()
+	flight, inFlight := m.pulls[img]
+	if !inFlight {
+		flight = &pullFlight{done: make(chan struct{})}
+		m.pulls[img] = flight
+		go func() {
+			pullCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+			defer cancel()
+			flight.err = m.pullImage(pullCtx, img)
+			close(flight.done)
+			m.pullMu.Lock()
+			delete(m.pulls, img)
+			m.pullMu.Unlock()
+		}()
+	}
+	m.pullMu.Unlock()
+
+	select {
+	case <-flight.done:
+		if flight.err != nil {
+			return false, flight.err
+		}
+		return true, nil
+	case <-ctx.Done():
+		return false, ctx.Err()
+	}
+}
+
+func (m *Manager) pullImage(ctx context.Context, img string) error {
+	rc, err := m.cli.ImagePull(ctx, img, image.PullOptions{})
+	if err != nil {
+		return fmt.Errorf("pull image %s: %w", img, err)
+	}
+	defer rc.Close()
+	if _, err := io.Copy(io.Discard, rc); err != nil {
+		return fmt.Errorf("pull image %s stream: %w", img, err)
+	}
+	return nil
 }
 
 // Close closes the underlying Docker API client.
@@ -134,10 +246,7 @@ func (m *Manager) Config() Config {
 
 // Spawn creates and starts an ephemeral container for a session, mounting any synced skills & rules read-only.
 func (m *Manager) Spawn(ctx context.Context, opts SpawnOptions) (*SpawnResult, error) {
-	img := strings.TrimSpace(opts.Image)
-	if img == "" {
-		img = m.cfg.DefaultImage
-	}
+	img := m.cfg.DefaultImage
 
 	rawWS := strings.TrimSpace(opts.Workspace)
 	ws := m.cfg.DefaultWorkspace
@@ -173,36 +282,39 @@ func (m *Manager) Spawn(ctx context.Context, opts SpawnOptions) (*SpawnResult, e
 		containerName = containerName[:48]
 	}
 
-	labels := map[string]string{
-		"tether.managed":    "true",
-		"tether.session_id": opts.SessionID,
-		"tether.user_id":    opts.UserID,
-	}
-	if wsName != "" {
-		labels["tether.workspace"] = wsName
-	}
+	labels := buildContainerLabels(m.cfg.CustomLabels, opts, wsName)
 
 	pidsLimit := int64(512)
-	resp, err := m.cli.ContainerCreate(ctx,
-		&container.Config{
-			Image:      img,
-			Cmd:        []string{"sleep", "infinity"},
-			WorkingDir: ws,
-			Env:        []string{"HOME=/root", "TETHER_SESSION_ID=" + opts.SessionID},
-			Labels:     labels,
-		},
-		&container.HostConfig{
-			Mounts:      mounts,
-			CapDrop:     []string{"ALL"},
-			SecurityOpt: []string{"no-new-privileges:true"},
-			Resources: container.Resources{
-				Memory:    m.cfg.MemoryMB * 1024 * 1024,
-				NanoCPUs:  int64(m.cfg.CPUs * 1e9),
-				PidsLimit: &pidsLimit,
+	createContainer := func() (container.CreateResponse, error) {
+		return m.cli.ContainerCreate(ctx,
+			&container.Config{
+				Image:      img,
+				Cmd:        []string{"sleep", "infinity"},
+				WorkingDir: ws,
+				Env:        []string{"HOME=/root", "TETHER_SESSION_ID=" + opts.SessionID},
+				Labels:     labels,
 			},
-		},
-		nil, nil, containerName,
-	)
+			&container.HostConfig{
+				Mounts:      mounts,
+				CapDrop:     []string{"ALL"},
+				SecurityOpt: []string{"no-new-privileges:true"},
+				Resources: container.Resources{
+					Memory:    m.cfg.MemoryMB * 1024 * 1024,
+					NanoCPUs:  int64(m.cfg.CPUs * 1e9),
+					PidsLimit: &pidsLimit,
+				},
+			},
+			nil, nil, containerName,
+		)
+	}
+
+	resp, err := createContainer()
+	if err != nil && errdefs.IsNotFound(err) {
+		if _, pullErr := m.EnsureImage(ctx, img); pullErr != nil {
+			return nil, fmt.Errorf("create sandbox container (image=%s): %w", img, pullErr)
+		}
+		resp, err = createContainer()
+	}
 	if err != nil {
 		return nil, fmt.Errorf("create sandbox container (image=%s): %w", img, err)
 	}

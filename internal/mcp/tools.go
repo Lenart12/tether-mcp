@@ -17,14 +17,13 @@ func (h *Handler) executeTool(ctx context.Context, user *store.User, name string
 		var in struct {
 			Target    string `json:"target"`
 			Workspace string `json:"workspace"`
-			Image     string `json:"image"`
 			Title     string `json:"title"`
 			Handoff   string `json:"handoff"`
 		}
 		if err := json.Unmarshal(args, &in); err != nil {
 			return toolError("invalid arguments for init_workspace: " + err.Error()), "", nil
 		}
-		res, err := h.broker.InitWorkspace(ctx, user, in.Target, in.Workspace, in.Image, in.Title, in.Handoff)
+		res, err := h.broker.InitWorkspace(ctx, user, in.Target, in.Workspace, in.Title, in.Handoff)
 		if err != nil {
 			var targetErr *broker.TargetUnavailableError
 			if errors.As(err, &targetErr) {
@@ -181,10 +180,6 @@ func registeredTools() []toolDef {
 					"workspace": map[string]any{
 						"type":        "string",
 						"description": "For 'sandbox': the project to work in (e.g. 'my-project'); its files under /workspace are kept between sessions. Omit to create a new saved workspace named after the title, or pass 'scratch' for a temporary sandbox whose files are deleted after 30 idle minutes. For a paired host: a folder path or known workspace name.",
-					},
-					"image": map[string]any{
-						"type":        "string",
-						"description": "Optional Docker image override when target is 'sandbox'.",
 					},
 					"title": map[string]any{
 						"type":        "string",

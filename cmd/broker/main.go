@@ -53,7 +53,17 @@ func main() {
 		os.Exit(1)
 	}
 
-	sandboxImage := envOr("TETHER_SANDBOX_IMAGE", "tether-sandbox:latest")
+	defaultSandboxImage := version.DefaultSandboxImage()
+	sandboxImage := defaultSandboxImage
+	if override := strings.TrimSpace(os.Getenv("TETHER_SANDBOX_IMAGE")); override != "" {
+		sandboxImage = override
+		logger.Warn("using custom TETHER_SANDBOX_IMAGE", "image", sandboxImage, "default", defaultSandboxImage)
+	}
+	sandboxLabels, err := sandbox.ParseLabels(os.Getenv("TETHER_SANDBOX_LABELS"))
+	if err != nil {
+		logger.Error("invalid TETHER_SANDBOX_LABELS", "err", err)
+		os.Exit(1)
+	}
 	sandboxWorkspace := envOr("TETHER_SANDBOX_DEFAULT_WORKSPACE", "/workspace")
 	idleTTL := envDuration("TETHER_SANDBOX_IDLE_TTL", 30*time.Minute)
 	reaperInterval := envDuration("TETHER_SANDBOX_REAPER_INTERVAL", 30*time.Second)
@@ -101,6 +111,7 @@ func main() {
 	logStartupWarnings(logger, publicURL, devAuth, authSrv.GoogleOIDCConfigured(), allowedEmails)
 
 	var sandboxRT sandbox.Runtime
+	dockerConnected := false
 	sbxMgr, err := sandbox.NewManager(sandbox.Config{
 		DefaultImage:     sandboxImage,
 		DefaultWorkspace: sandboxWorkspace,
@@ -110,6 +121,7 @@ func main() {
 		CPUs:             cpus,
 		DataDir:          dataDir,
 		HostDataDir:      hostDataDir,
+		CustomLabels:     sandboxLabels,
 	})
 	if err != nil {
 		logger.Warn("docker sandbox manager failed to initialize; sandbox target disabled", "err", err)
@@ -119,6 +131,7 @@ func main() {
 		if pingErr := sbxMgr.Ping(pingCtx); pingErr != nil {
 			logger.Warn("docker daemon unreachable at startup", "err", pingErr)
 		} else {
+			dockerConnected = true
 			logger.Info("connected to docker daemon", "default_image", sandboxImage, "idle_ttl", idleTTL)
 			cleanupOrphanSandboxes(ctx, st, sbxMgr, logger)
 		}
@@ -137,6 +150,22 @@ func main() {
 	}
 	var bgWG sync.WaitGroup
 	if sbxMgr != nil {
+		if dockerConnected {
+			bgWG.Add(1)
+			go func() {
+				defer bgWG.Done()
+				pullCtx, pullCancel := context.WithTimeout(ctx, 5*time.Minute)
+				defer pullCancel()
+				pulled, pullErr := sbxMgr.EnsureImage(pullCtx, sandboxImage)
+				if pullErr != nil {
+					logger.Warn("sandbox image prepull failed", "image", sandboxImage, "err", pullErr)
+					return
+				}
+				if pulled {
+					logger.Info("pulled sandbox image", "image", sandboxImage)
+				}
+			}()
+		}
 		reaper := sandbox.NewReaper(st, sbxMgr, idleTTL, reaperInterval, logger)
 		reaper.SetOnReaped(brk.HandleSessionReaped)
 		reaper.SetBusyCheck(brk.Events().HasInFlight)

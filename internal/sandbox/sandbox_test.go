@@ -356,3 +356,43 @@ func TestDockerSandboxIntegration(t *testing.T) {
 		t.Fatalf("manage_task stop failed: err=%v out=%s", err, stopOut)
 	}
 }
+
+func TestParseLabels(t *testing.T) {
+	got, err := ParseLabels("")
+	if err != nil || got != nil {
+		t.Fatalf("empty labels: got=%v err=%v", got, err)
+	}
+
+	got, err = ParseLabels("app.skip, env = prod , foo=bar=baz,")
+	if err != nil {
+		t.Fatalf("ParseLabels valid: %v", err)
+	}
+	if len(got) != 3 || got["app.skip"] != "" || got["env"] != "prod" || got["foo"] != "bar=baz" {
+		t.Fatalf("unexpected parsed labels: %+v", got)
+	}
+
+	if _, err := ParseLabels("=value"); err == nil {
+		t.Fatalf("expected error for empty label key")
+	}
+	if _, err := ParseLabels("tether.managed=false"); err == nil {
+		t.Fatalf("expected error for reserved tether.* label")
+	}
+}
+
+func TestBuildContainerLabels(t *testing.T) {
+	labels := buildContainerLabels(
+		map[string]string{
+			"app.skip":       "true",
+			"tether.managed": "false",
+			"custom.team":    "ops",
+		},
+		SpawnOptions{SessionID: "sess_1", UserID: "u1"},
+		"my-proj",
+	)
+	if labels["app.skip"] != "true" || labels["custom.team"] != "ops" {
+		t.Fatalf("missing custom labels: %+v", labels)
+	}
+	if labels["tether.managed"] != "true" || labels["tether.session_id"] != "sess_1" || labels["tether.user_id"] != "u1" || labels["tether.workspace"] != "my-proj" {
+		t.Fatalf("internal labels not preserved: %+v", labels)
+	}
+}
