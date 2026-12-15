@@ -11,7 +11,7 @@ LDFLAGS := -s -w $(VERSION_LDFLAGS)
 WIN_LDFLAGS := -H windowsgui $(VERSION_LDFLAGS)
 
 build-web:
-	cd web && ([ -d node_modules ] || npm ci) && npm run build && touch dist/.gitkeep
+	cd web && ([ -d node_modules ] || npm ci) && npm run build
 
 build-broker: build-web
 	go build -trimpath -ldflags "$(LDFLAGS)" -o bin/tether-broker ./cmd/broker
