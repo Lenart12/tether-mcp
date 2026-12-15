@@ -47,6 +47,7 @@ type AuthResponse struct {
 	Signature        string          `json:"signature"`  // base64-encoded Ed25519 signature over raw nonce bytes
 	OS               string          `json:"os"`
 	Arch             string          `json:"arch"`
+	Version          string          `json:"version,omitempty"`
 	DefaultWorkspace string          `json:"default_workspace"`
 	Workspaces       []WorkspaceInfo `json:"workspaces,omitempty"`
 }
@@ -76,9 +77,19 @@ type ToolRequest struct {
 	Params    json.RawMessage `json:"params,omitempty"`
 }
 
+// Image carries raw raster image bytes and metadata returned by view_file.
+type Image struct {
+	Data     []byte `json:"data"`
+	MimeType string `json:"mime_type"`
+	Width    int    `json:"width,omitempty"`
+	Height   int    `json:"height,omitempty"`
+	Size     int64  `json:"size,omitempty"`
+}
+
 // ToolResponse carries the result of a ToolRequest back to the Broker.
 type ToolResponse struct {
 	Output string `json:"output,omitempty"`
+	Image  *Image `json:"image,omitempty"`
 	Error  string `json:"error,omitempty"`
 }
 

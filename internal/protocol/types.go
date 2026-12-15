@@ -121,13 +121,21 @@ type CreateFileParams struct {
 	Overwrite bool   `json:"overwrite,omitempty"`
 }
 
-// EditFileParams are inputs for edit_file.
-type EditFileParams struct {
-	SessionID  string `json:"session_id"`
-	Path       string `json:"path"`
+// EditHunk represents a single search-and-replace operation inside edit_file.
+type EditHunk struct {
 	OldText    string `json:"old_text"`
 	NewText    string `json:"new_text"`
 	ReplaceAll bool   `json:"replace_all,omitempty"`
+}
+
+// EditFileParams are inputs for edit_file.
+type EditFileParams struct {
+	SessionID  string     `json:"session_id"`
+	Path       string     `json:"path"`
+	OldText    string     `json:"old_text,omitempty"`
+	NewText    string     `json:"new_text,omitempty"`
+	ReplaceAll bool       `json:"replace_all,omitempty"`
+	Edits      []EditHunk `json:"edits,omitempty"`
 }
 
 // RunCommandParams are inputs for run_command.
@@ -196,6 +204,34 @@ type ManageTaskParams struct {
 	Cwd       string `json:"cwd,omitempty"`
 	Input     string `json:"input,omitempty"`
 	TailBytes int    `json:"tail_bytes,omitempty"`
+	WaitMs    int    `json:"wait_ms,omitempty"`
+	IdleMs    int    `json:"idle_ms,omitempty"`
+}
+
+const (
+	MaxTaskWait     = 30 * time.Second
+	DefaultTaskIdle = 500 * time.Millisecond
+)
+
+// ClampTaskWait normalizes wait_ms and idle_ms for interactive manage_task waits.
+// Wait is capped at MaxTaskWait (30s); when wait > 0 and idleMs <= 0, idle defaults to 500ms.
+func ClampTaskWait(waitMs, idleMs int) (wait, idle time.Duration) {
+	if waitMs <= 0 {
+		return 0, 0
+	}
+	wait = time.Duration(waitMs) * time.Millisecond
+	if wait > MaxTaskWait {
+		wait = MaxTaskWait
+	}
+	if idleMs <= 0 {
+		idle = DefaultTaskIdle
+	} else {
+		idle = time.Duration(idleMs) * time.Millisecond
+	}
+	if idle > wait {
+		idle = wait
+	}
+	return wait, idle
 }
 
 // TaskInfo describes an async background task running inside a session.
@@ -323,7 +359,7 @@ type UserNotification struct {
 
 // UIStreamEvent is pushed over SSE to connected Broker web UI / Wails Host clients.
 type UIStreamEvent struct {
-	Type      string    `json:"type"` // tool_call | session_event | handoff | idle_alert | user_notification | session_updated | task_updated | host_updated
+	Type      string    `json:"type"` // tool_call | session_event | handoff | idle_alert | user_notification | session_updated | task_updated | host_updated | approval_requested | approval_resolved
 	SessionID string    `json:"session_id,omitempty"`
 	Payload   any       `json:"payload"`
 	Timestamp time.Time `json:"timestamp"`

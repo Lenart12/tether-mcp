@@ -1,3 +1,15 @@
+FROM golang:1.27-trixie AS extract-builder
+
+WORKDIR /src
+
+COPY go.mod go.sum ./
+RUN go mod download
+
+COPY cmd/extract/ ./cmd/extract/
+COPY internal/media/ ./internal/media/
+
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/tether-extract ./cmd/extract
+
 FROM node:24-trixie-slim
 
 ARG VERSION=dev
@@ -56,6 +68,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /usr/local/bin/
 COPY --from=mikefarah/yq:4 /usr/bin/yq /usr/local/bin/yq
+COPY --from=extract-builder /out/tether-extract /usr/local/bin/tether-extract
 
 RUN mkdir -p /workspace /tmp/tether-spill /root/.agents/skills /root/.gemini/skills /root/.gemini/config/rules /root/.gemini/config/plugins
 
