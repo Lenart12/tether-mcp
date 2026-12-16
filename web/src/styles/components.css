@@ -693,6 +693,11 @@ button.chip.active {
   box-shadow: inset 3px 0 var(--accent-green);
 }
 
+.code-line.hl {
+  background: var(--bg-diff-hunk);
+  box-shadow: inset 3px 0 var(--accent-blue);
+}
+
 .code-line.del {
   background: var(--bg-diff-del);
   box-shadow: inset 3px 0 var(--accent-red);

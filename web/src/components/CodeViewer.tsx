@@ -1,4 +1,4 @@
-import { type ReactNode, useEffect, useMemo, useState } from "react";
+import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import type { TokenStream } from "prismjs";
 
 const LANGS: Record<string, string> = {
@@ -122,13 +122,24 @@ export function DiffCodeViewer({ text, path }: { text: string; path?: string }) 
   );
 }
 
-export function PlainCodeViewer({ text, path }: { text: string; path?: string }) {
+export function PlainCodeViewer({ text, path, lines: range }: { text: string; path?: string; lines?: [number, number] }) {
   const lines = useMemo(() => text.replace(/\r\n/g, "\n").split("\n"), [text]);
   const hl = useHighlight(lines, path);
+  const first = useRef<HTMLDivElement>(null);
+  // Scrolls only the viewer's container; scrollIntoView would also shift the surrounding layout.
+  useEffect(() => {
+    const el = first.current;
+    const box = el?.parentElement?.parentElement;
+    if (el && box) box.scrollTop += el.getBoundingClientRect().top - box.getBoundingClientRect().top;
+  }, [range, text]);
   return (
     <div className="code-view">
       {lines.map((line, i) => (
-        <div key={i} className="code-line">
+        <div
+          key={i}
+          ref={range && i + 1 === range[0] ? first : undefined}
+          className={`code-line ${range && i + 1 >= range[0] && i + 1 <= range[1] ? "hl" : ""}`}
+        >
           <span className="line-num">{i + 1}</span>
           <span className="line-content">{hl?.[i] ?? (line || " ")}</span>
         </div>

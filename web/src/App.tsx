@@ -722,9 +722,9 @@ export default function App() {
     setActiveSplitTabId(id);
   }, []);
 
-  const openFileTab = useCallback(async (sessionId: string, filePath: string) => {
+  const openFileTab = useCallback(async (sessionId: string, filePath: string, lines?: [number, number]) => {
     const id = `file:${filePath}`;
-    const tab: SplitTab = { id, kind: "file", title: baseName(filePath), path: filePath, loading: true };
+    const tab: SplitTab = { id, kind: "file", title: baseName(filePath), path: filePath, loading: true, lines };
     setSplitTabs((prev) => (prev.some((t) => t.id === id) ? prev.map((t) => (t.id === id ? tab : t)) : [...prev, tab]));
     setActiveSplitTabId(id);
     let file: { content: string; note?: string };
@@ -1094,7 +1094,7 @@ export default function App() {
           onDismissAttention={() => dismissAttention(currentSession.id)}
           onOpenReview={openReviewTab}
           onOpenDiff={openDiffTab}
-          onOpenFile={(p) => void openFileTab(currentSession.id, p)}
+          onOpenFile={(p, lines) => void openFileTab(currentSession.id, p, lines)}
           onSendNote={async (note) => {
             try {
               await api.addNote(currentSession.id, note);

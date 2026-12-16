@@ -110,7 +110,7 @@ export function SplitPane({
             ) : activeTab.kind === "diff" ? (
               <DiffCodeViewer text={activeTab.diffText || ""} path={activeTab.path} />
             ) : (
-              <PlainCodeViewer text={activeTab.content || ""} path={activeTab.path} />
+              <PlainCodeViewer text={activeTab.content || ""} path={activeTab.path} lines={activeTab.lines} />
             )}
           </div>
         </>

@@ -22,6 +22,7 @@ export interface SplitTab {
   content?: string;
   note?: string;
   loading?: boolean;
+  lines?: [number, number];
 }
 
 export type StreamBlock =

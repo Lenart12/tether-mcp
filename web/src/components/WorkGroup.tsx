@@ -26,7 +26,7 @@ export function WorkGroupView({
   totalMs: number;
   defaultOpen: boolean;
   onOpenDiff: (df: DiffFile) => void;
-  onOpenFile: (path: string) => void;
+  onOpenFile: (path: string, lines?: [number, number]) => void;
   tasks: TaskInfo[];
   onOpenTask: (taskId?: string) => void;
 }) {
@@ -69,7 +69,7 @@ function ToolCallRow({
 }: {
   call: ToolCallLog;
   onOpenDiff: (df: DiffFile) => void;
-  onOpenFile: (path: string) => void;
+  onOpenFile: (path: string, lines?: [number, number]) => void;
   tasks: TaskInfo[];
   onOpenTask: (taskId?: string) => void;
 }) {
@@ -93,15 +93,17 @@ function ToolCallRow({
 
   if (call.tool_name === "view_file") {
     const p = String(args.path || "");
-    const range = args.end_line ? ` #L${args.start_line || 1}-${args.end_line}` : "";
+    const lines: [number, number] | undefined = args.end_line
+      ? [Number(args.start_line) || 1, Number(args.end_line)]
+      : undefined;
     return (
       <div className="tool-row">
         <div className="tool-head">
           <span className="tool-verb">Read</span>
-          <button className="tool-target" title={p} onClick={() => onOpenFile(p)}>
+          <button className="tool-target" title={p} onClick={() => onOpenFile(p, lines)}>
             <FileIcon path={p} />
             {baseName(p)}
-            {range}
+            {lines && ` #L${lines[0]}-${lines[1]}`}
           </button>
           {errorToggle}
         </div>

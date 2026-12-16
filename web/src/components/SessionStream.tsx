@@ -51,7 +51,7 @@ export function SessionStream({
   onDismissAttention?: () => void;
   onOpenReview: (reviewId: string) => void;
   onOpenDiff: (df: DiffFile) => void;
-  onOpenFile: (path: string) => void;
+  onOpenFile: (path: string, lines?: [number, number]) => void;
   onSendNote: (note: string) => Promise<void>;
   onOpenTask: (taskId?: string) => void;
   onSelectSession: (sessionId: string) => void;
