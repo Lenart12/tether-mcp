@@ -78,7 +78,7 @@ func (s *Store) UpdateHostWorkspaces(ctx context.Context, hostID string, workspa
 		wsJSON = []byte("[]")
 	}
 	now := time.Now().UTC().Unix()
-	_, err = s.db.ExecContext(ctx, `UPDATE hosts SET workspaces_json = ?, last_seen = ?, updated_at = ? WHERE id = ?`, string(wsJSON), now, now, hostID)
+	_, err = s.db.ExecContext(ctx, `UPDATE hosts SET workspaces = ?, last_seen = ?, updated_at = ? WHERE id = ?`, string(wsJSON), now, now, hostID)
 	return err
 }
 

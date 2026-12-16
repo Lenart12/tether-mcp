@@ -213,6 +213,11 @@ func (e *Executor) Policy() HostPolicy {
 	return cloneHostPolicy(e.policy)
 }
 
+// ListWorkspaces returns the host's projects: registered ones plus those found in shared folders.
+func (e *Executor) ListWorkspaces() []protocol.WorkspaceInfo {
+	return DiscoverHostWorkspaces(e.Policy().WorkspaceRoots, e.effectiveHomeDir())
+}
+
 // SetHomeDir configures the home directory used for global skills & rules discovery.
 func (e *Executor) SetHomeDir(homeDir string) {
 	e.mu.Lock()

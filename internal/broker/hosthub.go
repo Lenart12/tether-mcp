@@ -31,6 +31,7 @@ import (
 // LocalHostExecutor executes tool requests in-process without a WebSocket tunnel.
 type LocalHostExecutor interface {
 	HandleToolRequestResponse(ctx context.Context, req protocol.ToolRequest) (protocol.ToolResponse, error)
+	ListWorkspaces() []protocol.WorkspaceInfo
 }
 
 var allowedConfigBundles = map[string]bool{
@@ -326,6 +327,18 @@ func (h *HostHub) NotifyRevoked(hostID string) {
 	}
 }
 
+func (h *HostHub) updateWorkspaces(hc *hostConn, ws []protocol.WorkspaceInfo) {
+	if err := h.broker.store.UpdateHostWorkspaces(context.Background(), hc.hostID, ws); err != nil {
+		slog.Warn("update host workspaces failed", "host_id", hc.hostID, "err", err)
+		return
+	}
+	h.broker.events.Publish(hc.userID, protocol.UIStreamEvent{
+		Type:      "host_updated",
+		Payload:   map[string]any{"host_id": hc.hostID},
+		Timestamp: time.Now().UTC(),
+	})
+}
+
 // CallToolResponse dispatches a tool request over the WebSocket tunnel to hostID and awaits the full ToolResponse.
 func (h *HostHub) CallToolResponse(ctx context.Context, hostID string, req protocol.ToolRequest) (protocol.ToolResponse, error) {
 	h.mu.Lock()
@@ -341,6 +354,10 @@ func (h *HostHub) CallToolResponse(ctx context.Context, hostID string, req proto
 		}
 		if resp.Error != "" {
 			return protocol.ToolResponse{}, errors.New(resp.Error)
+		}
+		// A tunneled host pushes its new list itself; the in-process one has no tunnel to push over.
+		if req.Tool == "create_workspace" || req.Tool == "remove_workspace" {
+			h.updateWorkspaces(hc, hc.localExec.ListWorkspaces())
 		}
 		return resp, nil
 	}
@@ -799,15 +816,7 @@ func (h *HostHub) HandleHostWS(w http.ResponseWriter, r *http.Request) {
 			case protocol.TunnelWorkspacesUpdate:
 				var wu protocol.WorkspacesUpdatePayload
 				if err := json.Unmarshal(msg.Payload, &wu); err == nil {
-					if err := h.broker.store.UpdateHostWorkspaces(context.Background(), hc.hostID, wu.Workspaces); err != nil {
-						slog.Warn("update host workspaces failed", "host_id", hc.hostID, "err", err)
-					} else {
-						h.broker.events.Publish(hc.userID, protocol.UIStreamEvent{
-							Type:      "host_updated",
-							Payload:   map[string]any{"host_id": hc.hostID},
-							Timestamp: time.Now().UTC(),
-						})
-					}
+					h.updateWorkspaces(hc, wu.Workspaces)
 				}
 
 			case protocol.TunnelUITokenRefresh:

@@ -326,3 +326,56 @@ func extractFormInput(htmlBody, fieldName string) string {
 	}
 	return m[1]
 }
+
+func TestStandaloneProjectListFollowsCreateAndRemove(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+	authSrv, err := auth.NewServer(ctx, st, auth.Config{PublicURL: "http://127.0.0.1:8787", StandaloneMode: true})
+	if err != nil {
+		t.Fatalf("auth.NewServer: %v", err)
+	}
+	owner, err := authSrv.EnsureLocalUser(ctx)
+	if err != nil {
+		t.Fatalf("EnsureLocalUser: %v", err)
+	}
+
+	home := t.TempDir()
+	brk := broker.New(st, nil, broker.Config{DefaultWorkspace: home, Standalone: true})
+	exec := hostagent.NewExecutor(nil)
+	exec.SetHomeDir(home)
+	exec.SetPolicy(hostagent.HostPolicy{SecurityMode: hostagent.SecurityModeFull, AllowShell: true, HomeDir: home, WorkspaceRoots: []string{home}, DefaultWorkspace: home})
+	if err := brk.Hosts().RegisterLocal("host_local_1", owner.ID, "local-box", "linux", "amd64", home, exec.ListWorkspaces(), exec); err != nil {
+		t.Fatalf("RegisterLocal: %v", err)
+	}
+
+	listed := func(path string) bool {
+		targets, err := brk.ListTargets(ctx, owner.ID)
+		if err != nil {
+			t.Fatalf("ListTargets: %v", err)
+		}
+		for _, w := range targets[0].Workspaces {
+			if w.Path == path {
+				return true
+			}
+		}
+		return false
+	}
+
+	proj := filepath.Join(t.TempDir(), "ribica")
+	if _, err := brk.CreateHostWorkspace(ctx, owner.ID, "host_local_1", "", proj); err != nil {
+		t.Fatalf("CreateHostWorkspace: %v", err)
+	}
+	if !listed(proj) {
+		t.Fatalf("expected %s to be listed after create", proj)
+	}
+	if err := brk.RemoveHostWorkspace(ctx, owner.ID, "host_local_1", proj); err != nil {
+		t.Fatalf("RemoveHostWorkspace: %v", err)
+	}
+	if listed(proj) {
+		t.Fatalf("expected %s to be gone after remove", proj)
+	}
+}
