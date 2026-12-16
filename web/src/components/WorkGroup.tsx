@@ -92,21 +92,26 @@ function ToolCallRow({
   );
 
   if (call.tool_name === "view_file") {
-    const p = String(args.path || "");
-    const lines: [number, number] | undefined = args.end_line
-      ? [Number(args.start_line) || 1, Number(args.end_line)]
-      : undefined;
+    const files = (Array.isArray(args.files) ? args.files : [args]) as Record<string, unknown>[];
     return (
       <div className="tool-row">
-        <div className="tool-head">
-          <span className="tool-verb">Read</span>
-          <button className="tool-target" title={p} onClick={() => onOpenFile(p, lines)}>
-            <FileIcon path={p} />
-            {baseName(p)}
-            {lines && ` #L${lines[0]}-${lines[1]}`}
-          </button>
-          {errorToggle}
-        </div>
+        {files.map((f, i) => {
+          const p = String(f.path || "");
+          const lines: [number, number] | undefined = f.end_line
+            ? [Number(f.start_line) || 1, Number(f.end_line)]
+            : undefined;
+          return (
+            <div key={i} className="tool-head">
+              <span className="tool-verb">Read</span>
+              <button className="tool-target" title={p} onClick={() => onOpenFile(p, lines)}>
+                <FileIcon path={p} />
+                {baseName(p)}
+                {lines && ` #L${lines[0]}-${lines[1]}`}
+              </button>
+              {i === 0 && errorToggle}
+            </div>
+          );
+        })}
         {errorDetail}
       </div>
     );

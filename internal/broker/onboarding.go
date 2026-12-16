@@ -53,7 +53,7 @@ func sessionGuide(kind protocol.TargetKind) []string {
 	g := []string{
 		"Pass this session_id on every tool call.",
 		"Follow the returned rules. When a task matches an entry in skills, load it with read_skill before acting.",
-		"Read files with view_file (use start_line/end_line on large files) before editing. Make changes with create_file and edit_file so the user sees reviewable diffs in Tether.",
+		"Read files with view_file (use start_line/end_line on large files, files=[...] to read several at once) before editing. Make changes with create_file and edit_file so the user sees reviewable diffs in Tether.",
 		"Use run_command for shell commands (long-running ones auto-background as a task) and manage_task for background processes.",
 		"Inline output over 10 KiB is cut and the full text is saved under /tmp/tether-spill/; read slices of it with view_file. Background tasks keep the last 256 KiB per stream.",
 		"Gemini limits tool calls per reply: batch related shell commands into one run_command and group edits.",

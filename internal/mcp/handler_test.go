@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -653,5 +654,73 @@ func TestMCPViewFileImageAndPiggyback(t *testing.T) {
 	}
 	if strings.Contains(viewLog.Output, wantB64) {
 		t.Fatalf("stored SQLite output must not contain base64 image data")
+	}
+}
+
+type missingFileRuntime struct{ stubRuntime }
+
+func (missingFileRuntime) ViewFile(_ context.Context, _, _ string, p protocol.ViewFileParams) (string, *protocol.Image, error) {
+	if p.Path == "missing.txt" {
+		return "", nil, errors.New("no such file")
+	}
+	return fmt.Sprintf("File: %s L%d-%d", p.Path, p.StartLine, p.EndLine), nil, nil
+}
+
+func TestMCPViewFileBatch(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "batch.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	authSrv, err := auth.NewServer(ctx, st, auth.Config{PublicURL: "https" + "://tether.test"})
+	if err != nil {
+		t.Fatalf("new auth: %v", err)
+	}
+	u, err := st.UpsertUserByGoogleSub(ctx, store.User{ID: "u1", GoogleSub: "sub1", Email: "dev@test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, err := authSrv.MintAccessToken(u, "mcp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := broker.New(st, missingFileRuntime{}, broker.Config{DefaultWorkspace: "/workspace", IdleTTL: 30 * time.Minute})
+	mcpHandler := authSrv.RequireAuth(NewHandler(b, authSrv.PublicURL()))
+
+	initRec := postRPC(t, mcpHandler, tok, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"init_workspace","arguments":{"target":"sandbox","title":"Batch test"}}}`)
+	var initResp struct {
+		Result callToolResult `json:"result"`
+	}
+	if err := json.Unmarshal(initRec.Body.Bytes(), &initResp); err != nil {
+		t.Fatalf("decode init_workspace: %v", err)
+	}
+	var snap protocol.WorkspaceSnapshot
+	if err := json.Unmarshal([]byte(initResp.Result.Content[0].Text), &snap); err != nil || snap.SessionID == "" {
+		t.Fatalf("decode snapshot: %v", err)
+	}
+
+	call := func(files string) callToolResult {
+		rec := postRPC(t, mcpHandler, tok, fmt.Sprintf(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"view_file","arguments":{"session_id":%q,"files":%s}}}`, snap.SessionID, files))
+		var resp struct {
+			Result callToolResult `json:"result"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode view_file: %v", err)
+		}
+		return resp.Result
+	}
+
+	res := call(`[{"path":"a.go","start_line":5,"end_line":9},{"path":"missing.txt"},{"path":"b.go"}]`)
+	want := "File: a.go L5-9\n\nError reading missing.txt: no such file\n\nFile: b.go L0-0"
+	if res.IsError || res.Content[0].Text != want {
+		t.Fatalf("partial batch = %+v, want text %q", res, want)
+	}
+	if res = call(`[{"path":"missing.txt"}]`); !res.IsError {
+		t.Fatalf("all-failed batch should be an error: %+v", res)
+	}
+	if res = call(`[` + strings.Repeat(`{"path":"a.go"},`, maxViewFiles) + `{"path":"a.go"}]`); !res.IsError {
+		t.Fatalf("oversized batch should be rejected: %+v", res)
 	}
 }

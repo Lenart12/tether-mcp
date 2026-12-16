@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/Lenart12/tether-mcp/internal/broker"
 	"github.com/Lenart12/tether-mcp/internal/protocol"
@@ -46,11 +47,17 @@ func (h *Handler) executeTool(ctx context.Context, user *store.User, name string
 		return toolJSON(res.Snapshot), res.Snapshot.SessionID, nil
 
 	case "view_file":
-		var in protocol.ViewFileParams
+		var in struct {
+			protocol.ViewFileParams
+			Files []protocol.ViewFileParams `json:"files"`
+		}
 		if err := json.Unmarshal(args, &in); err != nil {
 			return toolError("invalid arguments for view_file: " + err.Error()), in.SessionID, nil
 		}
-		out, img, err := h.broker.ViewFile(ctx, user.ID, in)
+		if len(in.Files) > 0 {
+			return h.viewFiles(ctx, user.ID, in.SessionID, in.Files), in.SessionID, nil
+		}
+		out, img, err := h.broker.ViewFile(ctx, user.ID, in.ViewFileParams)
 		if err != nil {
 			return toolError(err.Error()), in.SessionID, nil
 		}
@@ -168,6 +175,35 @@ func (h *Handler) executeTool(ctx context.Context, user *store.User, name string
 	}
 }
 
+const maxViewFiles = 20
+
+// viewFiles reads each file in turn: all text goes into Content[0] (so the tool log keeps it), images follow.
+// ponytail: sequential reads, run them concurrently if large batches get slow.
+func (h *Handler) viewFiles(ctx context.Context, userID, sessionID string, files []protocol.ViewFileParams) *callToolResult {
+	if len(files) > maxViewFiles {
+		return toolError(fmt.Sprintf("view_file accepts at most %d files per call, got %d", maxViewFiles, len(files)))
+	}
+	texts := make([]string, 0, len(files))
+	var images []toolContent
+	failed := 0
+	for _, f := range files {
+		f.SessionID = sessionID
+		out, img, err := h.broker.ViewFile(ctx, userID, f)
+		if err != nil {
+			failed++
+			out = fmt.Sprintf("Error reading %s: %v", f.Path, err)
+		}
+		texts = append(texts, out)
+		if img != nil {
+			images = append(images, toolImage(out, img).Content[1])
+		}
+	}
+	res := toolText(strings.Join(texts, "\n\n"))
+	res.Content = append(res.Content, images...)
+	res.IsError = failed == len(files)
+	return res
+}
+
 func registeredTools() []toolDef {
 	return []toolDef{
 		{
@@ -198,15 +234,29 @@ func registeredTools() []toolDef {
 		},
 		{
 			Name:        "view_file",
-			Description: "Read a UTF-8 text file (with 1-based line numbers, optional line slicing, negative start_line tailing, and 10 KiB spill-to-disk), an image (PNG, JPEG, GIF, WebP up to 2 MiB, returned natively), or a document (PDF, DOCX, XLSX/XLSM, extracted as text/Markdown).",
+			Description: "Read a UTF-8 text file (with 1-based line numbers, optional line slicing, negative start_line tailing, and 10 KiB spill-to-disk), an image (PNG, JPEG, GIF, WebP up to 2 MiB, returned natively), or a document (PDF, DOCX, XLSX/XLSM, extracted as text/Markdown). Pass files to read up to 20 files in one call.",
 			InputSchema: map[string]any{
 				"type":     "object",
-				"required": []string{"session_id", "path"},
+				"required": []string{"session_id"},
 				"properties": map[string]any{
 					"session_id": map[string]any{"type": "string", "description": "Active session_id from init_workspace."},
-					"path":       map[string]any{"type": "string", "description": "Relative or absolute file path."},
+					"path":       map[string]any{"type": "string", "description": "Relative or absolute file path (single-file mode)."},
 					"start_line": map[string]any{"type": "integer", "description": "1-based start line (default 1; negative values tail the last N lines)."},
 					"end_line":   map[string]any{"type": "integer", "description": "1-based inclusive end line (default start_line + 299)."},
+					"files": map[string]any{
+						"type":        "array",
+						"maxItems":    maxViewFiles,
+						"description": "Files to read in one call (alternative to path/start_line/end_line). A file that fails is reported inline without failing the rest.",
+						"items": map[string]any{
+							"type":     "object",
+							"required": []string{"path"},
+							"properties": map[string]any{
+								"path":       map[string]any{"type": "string", "description": "Relative or absolute file path."},
+								"start_line": map[string]any{"type": "integer", "description": "1-based start line (default 1; negative values tail the last N lines)."},
+								"end_line":   map[string]any{"type": "integer", "description": "1-based inclusive end line (default start_line + 299)."},
+							},
+						},
+					},
 				},
 			},
 			Annotations: toolAnnotations{ReadOnlyHint: true, DestructiveHint: false, IdempotentHint: true, OpenWorldHint: false},
