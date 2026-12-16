@@ -408,10 +408,7 @@ func (b *Broker) allocateSession(ctx context.Context, user *store.User, target, 
 
 		snap, err := b.sandbox.Snapshot(ctx, spawned.ContainerID, spawned.Workspace)
 		if err != nil {
-			snap = &protocol.WorkspaceSnapshot{
-				Workspace:      spawned.Workspace,
-				DownstreamMCPs: []string{},
-			}
+			snap = &protocol.WorkspaceSnapshot{Workspace: spawned.Workspace}
 		}
 		snap.SessionID = sessionID
 		snap.ParentSessionID = parentSessionID
@@ -434,9 +431,6 @@ func (b *Broker) allocateSession(ctx context.Context, user *store.User, target, 
 			}
 		} else {
 			snap.Storage = fmt.Sprintf("Temporary sandbox: all files are deleted after %s without activity. To keep files, start a session with a workspace name instead.", b.cfg.IdleTTL)
-		}
-		if snap.DownstreamMCPs == nil {
-			snap.DownstreamMCPs = []string{}
 		}
 		snap.Guide = sessionGuide(protocol.TargetSandbox)
 
@@ -479,7 +473,7 @@ func (b *Broker) allocateSession(ctx context.Context, user *store.User, target, 
 			}
 			var snap protocol.WorkspaceSnapshot
 			if err := json.Unmarshal([]byte(rawSnap), &snap); err != nil {
-				snap = protocol.WorkspaceSnapshot{Workspace: ws, DownstreamMCPs: []string{}}
+				snap = protocol.WorkspaceSnapshot{Workspace: ws}
 			}
 			if snap.Workspace == "" {
 				snap.Workspace = ws
@@ -516,9 +510,6 @@ func (b *Broker) allocateSession(ctx context.Context, user *store.User, target, 
 			snap.TargetKind = protocol.TargetHost
 			snap.WorkspaceName = wsName
 			snap.Persistent = true
-			if snap.DownstreamMCPs == nil {
-				snap.DownstreamMCPs = []string{}
-			}
 			snap.Guide = sessionGuide(protocol.TargetHost)
 			return &InitWorkspaceResult{Snapshot: &snap}, nil
 		}
@@ -539,7 +530,7 @@ func (b *Broker) requireActiveSession(ctx context.Context, userID, sessionID str
 	}
 	sess, err := b.store.GetSessionForUser(ctx, sessionID, userID)
 	if errors.Is(err, store.ErrNotFound) {
-		return nil, fmt.Errorf("invalid session_id %q: not found for current user (call init_workspace to start a session)", sessionID)
+		return nil, errors.New("invalid session_id: not found for current user (call init_workspace to start a session)")
 	}
 	if err != nil {
 		return nil, err
@@ -551,9 +542,9 @@ func (b *Broker) requireActiveSession(ctx context.Context, userID, sessionID str
 			return nil, err
 		}
 	case "reaped":
-		return nil, fmt.Errorf("session %q was a temporary sandbox and expired after %s without activity; its files are gone. Start a new session with init_workspace", sessionID, b.cfg.IdleTTL)
+		return nil, fmt.Errorf("this session was a temporary sandbox and expired after %s without activity; its files are gone. Start a new session with init_workspace", b.cfg.IdleTTL)
 	default:
-		return nil, fmt.Errorf("session %q has ended (in Tether, or because its handoff moved to another chat): call init_workspace to start a new session", sessionID)
+		return nil, errors.New("this session has ended (in Tether, or because its handoff moved to another chat): call init_workspace to start a new session")
 	}
 	if sess.TargetKind == protocol.TargetHost && !b.hosts.IsOnline(sess.Target) {
 		name := sess.Target

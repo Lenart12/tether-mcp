@@ -19,7 +19,6 @@ func (m *Manager) Snapshot(ctx context.Context, containerID, workspace string) (
 	snap := &protocol.WorkspaceSnapshot{
 		Workspace:      ws,
 		IdleTTLSeconds: int(m.cfg.IdleTTL.Seconds()),
-		DownstreamMCPs: []string{},
 	}
 
 	// Top-level files

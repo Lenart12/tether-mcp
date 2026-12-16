@@ -1322,10 +1322,7 @@ func (e *Executor) checkJailedWorkspace(ws string) error {
 }
 
 func (e *Executor) buildSnapshot(ctx context.Context, ws string) protocol.WorkspaceSnapshot {
-	snap := protocol.WorkspaceSnapshot{
-		Workspace:      ws,
-		DownstreamMCPs: []string{},
-	}
+	snap := protocol.WorkspaceSnapshot{Workspace: ws}
 
 	if entries, err := os.ReadDir(ws); err == nil {
 		for _, ent := range entries {

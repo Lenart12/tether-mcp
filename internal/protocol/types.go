@@ -78,7 +78,6 @@ type WorkspaceSnapshot struct {
 	FilesTopLevel   []string       `json:"files_top_level,omitempty"`
 	Rules           []RuleDoc      `json:"rules,omitempty"`
 	Skills          []SkillSummary `json:"skills,omitempty"`
-	DownstreamMCPs  []string       `json:"downstream_mcps"`
 }
 
 // DiscoveryResult is returned when init_workspace is called with no target.

@@ -208,7 +208,7 @@ func registeredTools() []toolDef {
 	return []toolDef{
 		{
 			Name:        "init_workspace",
-			Description: "Discover available targets and known persistent workspaces per target (when target is omitted), allocate a session_id on a target ('sandbox' or a paired host), or claim a handoff (handoff=...). Returns the workspace/git snapshot, rules, 1-line skill index, downstream MCP server names, a guide with the working rules for this session (follow it), and for a handoff its instructions.",
+			Description: "Discover available targets and known persistent workspaces per target (when target is omitted), allocate a session_id on a target ('sandbox' or a paired host), or claim a handoff (handoff=...). Returns the workspace/git snapshot, rules, 1-line skill index, a guide with the working rules for this session (follow it), and for a handoff its instructions.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -354,13 +354,13 @@ func registeredTools() []toolDef {
 		},
 		{
 			Name:        "read_skill",
-			Description: "Load the full SKILL.md for a named skill and list its sibling resource files. Passing name='tether' loads the built-in Tether operator skill if no custom 'tether' skill overrides it.",
+			Description: "Load the full SKILL.md for a named skill and list its sibling resource files.",
 			InputSchema: map[string]any{
 				"type":     "object",
 				"required": []string{"session_id", "name"},
 				"properties": map[string]any{
 					"session_id": map[string]any{"type": "string", "description": "Active session_id from init_workspace."},
-					"name":       map[string]any{"type": "string", "description": "Skill name from the init_workspace skill index (or 'tether' for the bundled Tether operator skill)."},
+					"name":       map[string]any{"type": "string", "description": "Skill name from the init_workspace skill index."},
 				},
 			},
 			Annotations: toolAnnotations{ReadOnlyHint: true, DestructiveHint: false, IdempotentHint: true, OpenWorldHint: false},
@@ -399,7 +399,7 @@ func registeredTools() []toolDef {
 		},
 		{
 			Name:        "bootstrap_guide",
-			Description: "Interactive post-install and onboarding guide: returns live Tether deployment status, features, and an ordered set of safe, error-free, zero-side-effect calls covering all 11 tools for verification and upfront permission approval.",
+			Description: "Interactive post-install and onboarding guide: returns live Tether deployment status, features, and an ordered set of safe, error-free, zero-side-effect calls covering every tool for verification and upfront permission approval.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{

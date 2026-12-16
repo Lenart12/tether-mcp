@@ -40,11 +40,10 @@ func (m *mockSandbox) Remove(_ context.Context, id string) error {
 
 func (m *mockSandbox) Snapshot(_ context.Context, _, ws string) (*protocol.WorkspaceSnapshot, error) {
 	return &protocol.WorkspaceSnapshot{
-		Workspace:      ws,
-		FilesTopLevel:  []string{"README.md"},
-		Rules:          []protocol.RuleDoc{{Path: "/workspace/AGENTS.md", Content: "Be concise."}},
-		Skills:         []protocol.SkillSummary{{Name: "go-test", Description: "Runs go tests", Path: "/root/.agents/skills/go-test/SKILL.md"}},
-		DownstreamMCPs: []string{},
+		Workspace:     ws,
+		FilesTopLevel: []string{"README.md"},
+		Rules:         []protocol.RuleDoc{{Path: "/workspace/AGENTS.md", Content: "Be concise."}},
+		Skills:        []protocol.SkillSummary{{Name: "go-test", Description: "Runs go tests", Path: "/root/.agents/skills/go-test/SKILL.md"}},
 	}, nil
 }
 

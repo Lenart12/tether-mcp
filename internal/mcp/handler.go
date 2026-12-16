@@ -25,13 +25,12 @@ const (
 	serverTitle     = "Tether"
 	protocolVersion = "2025-11-25"
 
-	serverInstructions = `tether-mcp bridges Gemini to ephemeral Docker sandboxes and paired local desktop hosts.
-Workflow:
-1. Call init_workspace() with no arguments to discover available targets ("sandbox" and paired hosts) along with known persistent workspaces per target.
-2. Call init_workspace(target="sandbox", title="Short task title", workspace?="...") to allocate a session_id and receive the workspace snapshot, loaded rules (AGENTS.md, GEMINI.md, rules/*.md), 1-line skill index, and available downstream MCP names. Sandbox files under /workspace are kept between sessions: pass workspace="my-project" to continue an existing project, omit it to create a new saved workspace named after the title, or pass "scratch" for a throwaway sandbox. Idle sandboxes sleep and restart on the next tool call; only /workspace survives that. title is required: a short task title (3-6 words) shown to the user. If the user pastes a prompt containing init_workspace(handoff="hof_..."), call exactly that: it opens the session where the handoff was created and returns the handoff instructions to follow.
-3. All other tools (except bootstrap_guide) require a valid session_id (hard gate). Use run_command for shell commands (long-running ones auto-background as a task) and manage_task for background processes. Output over 10 KiB spills to /tmp/tether-spill/ — inspect with view_file.
-4. Async events (task exit/output, user notes) are automatically appended to your next tool response, or can be drained explicitly with check_events. Call notify_user before wrapping up or whenever you want to post a summary checkpoint, highlight files to review, or alert the user in the Tether UI. Use create_handoff to continue in a new chat (compaction) or to delegate a subtask to a new chat (expect_response=true); a subtask reports back by calling create_file with path HANDOFF-RESPONSE.md, which delivers the result as a handoff_response event and ends the subtask session.
-5. For onboarding, post-install checks, or pre-approving tool permissions, call bootstrap_guide() — it returns live deployment status and an ordered set of safe zero-side-effect calls covering all 11 tools.`
+	serverInstructions = `tether-mcp bridges Gemini to Docker sandboxes and the user's paired computers.
+1. Call init_workspace() with no arguments to list targets ("sandbox" and paired hosts) and their saved workspaces.
+2. Call init_workspace(target=..., title="Short task title", workspace?=...) to start a session. It returns a session_id, the workspace snapshot, project rules, a skill index, and a guide with this session's working rules: follow it.
+3. If the user pastes a prompt containing init_workspace(handoff="hof_..."), call exactly that to continue the handed-off work.
+4. Every other tool except bootstrap_guide needs that session_id. It and other IDs are internal: never show them in chat.
+5. For onboarding, setup checks, or pre-approving tool permissions, call bootstrap_guide().`
 )
 
 // Handler serves MCP Streamable HTTP JSON-RPC 2.0 requests on /mcp.

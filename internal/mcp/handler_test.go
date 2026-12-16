@@ -28,7 +28,7 @@ func (stubRuntime) Spawn(_ context.Context, opts sandbox.SpawnOptions) (*sandbox
 }
 func (stubRuntime) Remove(context.Context, string) error { return nil }
 func (stubRuntime) Snapshot(_ context.Context, _, ws string) (*protocol.WorkspaceSnapshot, error) {
-	return &protocol.WorkspaceSnapshot{Workspace: ws, DownstreamMCPs: []string{}}, nil
+	return &protocol.WorkspaceSnapshot{Workspace: ws}, nil
 }
 func (stubRuntime) ViewFile(_ context.Context, _, _ string, p protocol.ViewFileParams) (string, *protocol.Image, error) {
 	return "File: " + p.Path, nil, nil

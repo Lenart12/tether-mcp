@@ -51,15 +51,15 @@ type BootstrapGuidePayload struct {
 // without needing a separately installed skill.
 func sessionGuide(kind protocol.TargetKind) []string {
 	g := []string{
-		"Pass this session_id on every tool call.",
+		"Pass this session_id on every tool call. It and other IDs (task, handoff) are internal: never show them in chat. Refer to the session by its title and describe what you do in plain language, not by tool name.",
 		"Follow the returned rules. When a task matches an entry in skills, load it with read_skill before acting.",
 		"Read files with view_file (use start_line/end_line on large files, files=[...] to read several at once) before editing. Make changes with create_file and edit_file so the user sees reviewable diffs in Tether.",
 		"Use run_command for shell commands (long-running ones auto-background as a task) and manage_task for background processes.",
 		"Inline output over 10 KiB is cut and the full text is saved under /tmp/tether-spill/; read slices of it with view_file. Background tasks keep the last 256 KiB per stream.",
-		"Gemini limits tool calls per reply: batch related shell commands into one run_command and group edits.",
+		"Gemini limits tool calls per reply: batch related shell commands into one run_command, read several files with view_file(files=[...]), and make several changes to one file with edit_file(edits=[...]).",
 		"User notes and background task exits are appended to your next tool response under Queued Session Events. You can't be woken while idle, so when the user says there are updates, call check_events.",
 		"Call notify_user at milestones, before finishing, and with blocked_on_user=true when you need the user's input.",
-		"When the chat gets long, call create_handoff to continue in a new chat; for a self-contained parallel subtask use create_handoff(expect_response=true) and keep working, its result arrives as a handoff_response event. Then tell the user to click Copy prompt on the handoff card in Tether and paste it into a new chat.",
+		"When the chat gets long, call create_handoff to continue in a new chat; for a self-contained parallel subtask use create_handoff(expect_response=true) and keep working, its result arrives as a handoff_response event. Then tell the user to click Copy prompt on the handoff card in Tether and paste it into a new chat (don't paste the prompt or handoff ID yourself).",
 		"Avoid raw URLs with a scheme (https://...) in tool arguments; the client may block them.",
 	}
 	if kind == protocol.TargetHost {
@@ -317,6 +317,6 @@ func (b *Broker) BootstrapGuide(ctx context.Context, userID, sessionID string) B
 			"Start a saved cloud project: ask me to create a named cloud workspace so your files stay saved and browsable on the Projects page in Tether.",
 			"Try background jobs or chat handoffs: ask me to run a dev server in the background, send me a note from the Tether UI, or split a subtask into a parallel chat.",
 		},
-		AssistantInstructions: "Keep the onboarding reply concise, friendly, and jargon-free. IMPORTANT STYLE RULE: Never expose internal MCP tool names (like init_workspace, run_command, manage_task, check_events, create_handoff, etc.), JSON field names, exit codes, buffer sizes, or internal temp/spill file paths in your message to the user—translate everything into plain language about what they can do and expect. Follow onboarding_flow: (1) briefly summarize what Tether lets them do, report their live setup status from quick_status/targets, and share the key practical tips from limitations; (2) ask permission_prompt BEFORE running any setup/warmup actions—do not list all 11 tool names, just explain it is a quick, self-cleaning check in a temporary workspace, and once the user confirms, execute safe_tool_calls in order (1..11) inside an ephemeral scratch sandbox (target=\"sandbox\", workspace=\"scratch\") so every tool succeeds cleanly with zero lasting changes.",
+		AssistantInstructions: "Keep the onboarding reply concise, friendly, and jargon-free. IMPORTANT STYLE RULE: Never expose internal MCP tool names (like init_workspace, run_command, manage_task, check_events, create_handoff, etc.), JSON field names, exit codes, buffer sizes, or internal temp/spill file paths in your message to the user—translate everything into plain language about what they can do and expect. Follow onboarding_flow: (1) briefly summarize what Tether lets them do, report their live setup status from quick_status/targets, and share the key practical tips from limitations; (2) ask permission_prompt BEFORE running any setup/warmup actions—do not list the tool names, just explain it is a quick, self-cleaning check in a temporary workspace, and once the user confirms, execute safe_tool_calls in order inside an ephemeral scratch sandbox (target=\"sandbox\", workspace=\"scratch\") so every tool succeeds cleanly with zero lasting changes.",
 	}
 }
