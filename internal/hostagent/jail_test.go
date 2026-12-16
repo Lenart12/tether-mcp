@@ -324,24 +324,33 @@ func TestHostJailWorkspaceCreateAndRemove(t *testing.T) {
 		DefaultWorkspace: allowed,
 	})
 
-	// create_workspace outside allowed root must fail.
-	badCreate, _ := json.Marshal(map[string]string{"name": "rogue", "path": filepath.Join(outside, "rogue")})
+	// create_workspace only comes from the user's UI, so it may register a folder outside
+	// the jail, which then becomes usable until it is removed again.
+	userPick := filepath.Join(outside, "picked")
+	if err := exec.checkJailedWorkspace(userPick); err == nil {
+		t.Fatalf("expected unregistered outside folder to be jailed")
+	}
+	outCreate, _ := json.Marshal(map[string]string{"name": "picked", "path": userPick})
 	if _, err := exec.HandleToolRequest(ctx, protocol.ToolRequest{
 		Workspace: allowed,
 		Tool:      "create_workspace",
-		Params:    badCreate,
-	}); err == nil || !strings.Contains(err.Error(), "permission denied") {
-		t.Fatalf("expected create_workspace outside allowed roots to fail, got %v", err)
+		Params:    outCreate,
+	}); err != nil {
+		t.Fatalf("expected create_workspace outside allowed roots to succeed, got %v", err)
 	}
-
-	// remove_workspace outside allowed root must fail.
-	badRemove, _ := json.Marshal(map[string]string{"path": outside})
+	if err := exec.checkJailedWorkspace(userPick); err != nil {
+		t.Fatalf("expected UI-created project to be allowed, got %v", err)
+	}
+	outRemove, _ := json.Marshal(map[string]string{"path": userPick})
 	if _, err := exec.HandleToolRequest(ctx, protocol.ToolRequest{
 		Workspace: allowed,
 		Tool:      "remove_workspace",
-		Params:    badRemove,
-	}); err == nil || !strings.Contains(err.Error(), "permission denied") {
-		t.Fatalf("expected remove_workspace outside allowed roots to fail, got %v", err)
+		Params:    outRemove,
+	}); err != nil {
+		t.Fatalf("expected remove_workspace outside allowed roots to succeed, got %v", err)
+	}
+	if err := exec.checkJailedWorkspace(userPick); err == nil {
+		t.Fatalf("expected removed project to be jailed again")
 	}
 
 	// create_workspace & remove_workspace inside allowed root succeed.
@@ -437,5 +446,70 @@ func TestHostSnapshotRespectsJailAndShellPolicy(t *testing.T) {
 	}
 	if _, err := exec.HandleToolRequest(ctx, protocol.ToolRequest{Tool: "read_skill", Workspace: outside, Params: json.RawMessage(`{"name":"x"}`)}); err == nil || !strings.Contains(err.Error(), "outside allowed directories") {
 		t.Fatalf("expected read_skill outside the jail to be denied, got %v", err)
+	}
+}
+
+func TestHostJailAllowsRegisteredProjects(t *testing.T) {
+	home := t.TempDir()
+	external := filepath.Join(t.TempDir(), "feri")
+	if _, err := CreateAntigravityProject(home, home, "", external); err != nil {
+		t.Fatal(err)
+	}
+
+	exec := NewExecutor(nil)
+	exec.SetPolicy(HostPolicy{
+		SecurityMode:     SecurityModeJailed,
+		AllowShell:       true,
+		HomeDir:          home,
+		WorkspaceRoots:   []string{home},
+		DefaultWorkspace: home,
+	})
+
+	if err := exec.checkJailedWorkspace(external); err != nil {
+		t.Fatalf("expected registered project to be an allowed workspace, got %v", err)
+	}
+	if _, err := exec.createFile(external, protocol.CreateFileParams{Path: "notes.txt", Content: "ok\n"}); err != nil {
+		t.Fatalf("expected write inside registered project to succeed, got %v", err)
+	}
+
+	// Jailed file tools must not be able to register new projects themselves.
+	rogue := filepath.Join(antigravityProjectsDir(home), "rogue.json")
+	if _, err := exec.createFile(home, protocol.CreateFileParams{Path: rogue, Content: "{}"}); err == nil || !strings.Contains(err.Error(), "sensitive directory") {
+		t.Fatalf("expected write to projects registry to be denied, got %v", err)
+	}
+}
+
+func TestScannedProjectsAreMarkedAndNotRemovable(t *testing.T) {
+	home := t.TempDir()
+	shared := filepath.Join(home, "shared")
+	detected := filepath.Join(shared, "tarok")
+	if err := os.MkdirAll(detected, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(detected, "go.mod"), []byte("module tarok\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	registered := filepath.Join(shared, "reg")
+	if _, err := CreateAntigravityProject(home, home, "", registered); err != nil {
+		t.Fatal(err)
+	}
+
+	scanned := map[string]bool{}
+	for _, w := range DiscoverHostWorkspaces([]string{shared}, home) {
+		scanned[w.Path] = w.Scanned
+	}
+	if v, ok := scanned[detected]; !ok || !v {
+		t.Fatalf("expected %s to be listed as scanned, got %v", detected, scanned)
+	}
+	if v, ok := scanned[registered]; !ok || v {
+		t.Fatalf("expected %s to be listed as registered, got %v", registered, scanned)
+	}
+
+	exec := NewExecutor(nil)
+	exec.SetPolicy(HostPolicy{SecurityMode: SecurityModeJailed, AllowShell: true, HomeDir: home, WorkspaceRoots: []string{shared}})
+	params, _ := json.Marshal(map[string]string{"path": detected})
+	_, err := exec.HandleToolRequest(context.Background(), protocol.ToolRequest{Workspace: shared, Tool: "remove_workspace", Params: params})
+	if err == nil || !strings.Contains(err.Error(), "not a registered project") {
+		t.Fatalf("expected a clear error removing a scanned folder, got %v", err)
 	}
 }

@@ -112,6 +112,8 @@ func sensitiveWriteDirs(homeDir string) []string {
 		add(filepath.Join(h, ".ssh"))
 		add(filepath.Join(h, ".gnupg"))
 		add(filepath.Join(h, ".aws"))
+		// Registered projects widen the jail, so jailed file tools must not register their own.
+		add(antigravityProjectsDir(h))
 	}
 	return dirs
 }
@@ -163,6 +165,16 @@ func jailedPrimaryRules(policy HostPolicy, homeDir string) []DirectoryRule {
 		}
 		seen[key] = struct{}{}
 		out = append(out, DirectoryRule{Path: p, Mode: "rw"})
+	}
+	// Registered projects are listed as workspaces, so they must be usable too.
+	// ponytail: re-reads the projects dir on every check, cache it if that ever shows up in profiles.
+	for _, w := range DiscoverAntigravityProjects(homeDir) {
+		key := strings.ToLower(w.Path)
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, DirectoryRule{Path: w.Path, Mode: "rw"})
 	}
 	return out
 }

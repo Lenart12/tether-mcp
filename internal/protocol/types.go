@@ -21,6 +21,9 @@ type WorkspaceInfo struct {
 	Persistent bool       `json:"persistent"`
 	UpdatedAt  *time.Time `json:"updated_at,omitempty"`
 	FileCount  int        `json:"file_count,omitempty"`
+	// Scanned marks a host folder listed only because it sits in a shared folder; it isn't a
+	// registered project, so it can't be removed from the list.
+	Scanned bool `json:"scanned,omitempty"`
 }
 
 // WorkspaceFileEntry describes a file or directory inside a workspace.

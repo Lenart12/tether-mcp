@@ -267,6 +267,7 @@ func DiscoverWorkspaces(roots []string) []protocol.WorkspaceInfo {
 			Path:       clean,
 			Persistent: true,
 			UpdatedAt:  &t,
+			Scanned:    true,
 		})
 	}
 
@@ -459,22 +460,11 @@ func (e *Executor) handleTextToolRequest(ctx context.Context, home, ws string, r
 		if err != nil {
 			return "", err
 		}
-		ruleRoot, rel, err := e.validateWriteTarget(targetPath)
-		if err != nil {
+		// create_workspace and remove_workspace are only sent by the broker's management API
+		// (the user's own UI), never by MCP agents, so the folder the user picks is trusted
+		// and may sit outside the jail; registering it is what widens the jail.
+		if err := e.checkDeniedPath(targetPath); err != nil {
 			return "", err
-		}
-		if ruleRoot != "" {
-			root, oErr := os.OpenRoot(ruleRoot)
-			if oErr != nil {
-				return "", oErr
-			}
-			if rel != "." && rel != "" {
-				if mErr := root.MkdirAll(rel, 0o755); mErr != nil {
-					_ = root.Close()
-					return "", mErr
-				}
-			}
-			_ = root.Close()
 		}
 		info, err := CreateAntigravityProject(home, ws, p.Name, p.Path)
 		if err != nil {
@@ -503,10 +493,13 @@ func (e *Executor) handleTextToolRequest(ctx context.Context, home, ws string, r
 		if abs, aErr := filepath.Abs(targetPath); aErr == nil {
 			targetPath = filepath.Clean(abs)
 		}
-		if _, _, err := e.validateWriteTarget(targetPath); err != nil {
+		if err := e.checkDeniedPath(targetPath); err != nil {
 			return "", err
 		}
 		if err := RemoveAntigravityProject(home, p.Path); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return "", fmt.Errorf("%s is not a registered project; it is listed because it is inside a shared folder", targetPath)
+			}
 			return "", err
 		}
 		return `{"ok":true}`, nil
