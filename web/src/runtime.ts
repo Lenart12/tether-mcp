@@ -142,6 +142,13 @@ export function isDesktopHostMode(): boolean {
   return getBridge() !== null;
 }
 
+// GTK's folder dialog returns the highlighted subfolder if you open the folder before clicking Select.
+export const pickProjectFolder = (defaultDir: string, os?: string): Promise<string> =>
+  desktopHost.pickDirectory(
+    os === "linux" ? "New project: highlight the folder and click Select (don't open it)" : "New project: select a folder",
+    defaultDir,
+  );
+
 export const desktopHost = {
   getStatus: (): Promise<HostStatusSnapshot> => {
     const b = getBridge();

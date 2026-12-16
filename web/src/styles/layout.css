@@ -766,8 +766,13 @@
   text-align: left;
 }
 
-.menu button:hover {
+.menu button:hover:not(:disabled) {
   background: var(--bg-hover);
+}
+
+.menu button:disabled {
+  opacity: 0.6;
+  cursor: default;
 }
 
 .menu button.danger {

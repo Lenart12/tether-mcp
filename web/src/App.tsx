@@ -800,7 +800,7 @@ export default function App() {
     async (hostId: string, name: string, path = ""): Promise<WorkspaceInfo | null> => {
       try {
         const ws = await api.createHostWorkspace(hostId, name, path);
-        showToast(`Added project "${ws.name}"`);
+        showToast(`Added project "${ws.name}" (${ws.path})`);
         await loadAll();
         return ws;
       } catch (err) {

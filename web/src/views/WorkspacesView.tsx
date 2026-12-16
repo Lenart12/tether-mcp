@@ -4,7 +4,6 @@ import {
   Cloud,
   Download,
   Folder,
-  FolderOpen,
   FolderPlus,
   Laptop,
   MessageSquarePlus,
@@ -14,7 +13,7 @@ import {
 } from "lucide-react";
 import type { SessionInfo, TargetInfo, WorkspaceFileEntry, WorkspaceInfo } from "../api";
 import { FileIcon } from "../components/FileIcon";
-import { desktopHost } from "../runtime";
+import { pickProjectFolder } from "../runtime";
 import { formatBytes, formatRelTime, sessionDisplayName } from "../utils/format";
 
 export function WorkspacesView({
@@ -95,6 +94,19 @@ export function WorkspacesView({
         setHostProjInput("");
         setCreatingHostId(null);
       }
+    } finally {
+      setSubmittingHost(false);
+    }
+  };
+
+  const newFromFolder = async (host: TargetInfo) => {
+    if (submittingHost) return;
+    const picked = await pickProjectFolder(host.default_workspace || "", host.os).catch(() => "");
+    if (!picked) return;
+    setSubmittingHost(true);
+    try {
+      const created = await onCreateHostProject(host.id, "", picked);
+      if (created) onStartConversation(host.id, created.path);
     } finally {
       setSubmittingHost(false);
     }
@@ -217,12 +229,17 @@ export function WorkspacesView({
                   {host.online && !isAdding && (
                     <button
                       className="btn small"
+                      disabled={submittingHost}
                       onClick={() => {
+                        if (isLocal) {
+                          void newFromFolder(host);
+                          return;
+                        }
                         setCreatingHostId(host.id);
                         setHostProjInput("");
                       }}
                     >
-                      <Plus size={12} /> Add project
+                      <Plus size={12} /> {submittingHost && isLocal ? "Adding…" : "New project"}
                     </button>
                   )}
                 </div>
@@ -230,7 +247,7 @@ export function WorkspacesView({
                 {isAdding && (
                   <form className="card stack" onSubmit={(e) => void submitHostCreate(e, host.id)}>
                     <div className="row between">
-                      <span className="section-title">Add project on {host.name}</span>
+                      <span className="section-title">New project on {host.name}</span>
                       <button
                         type="button"
                         className="btn small ghost"
@@ -247,7 +264,7 @@ export function WorkspacesView({
                       <input
                         autoFocus
                         className="text-input grow"
-                        placeholder={`Project name or folder path (e.g. ~/src/my-project)`}
+                        placeholder="Project name or folder path"
                         value={hostProjInput}
                         disabled={submittingHost}
                         onChange={(e) => setHostProjInput(e.target.value)}
@@ -258,36 +275,20 @@ export function WorkspacesView({
                           }
                         }}
                       />
-                      {isLocal && (
-                        <button
-                          type="button"
-                          className="btn"
-                          title="Browse folder"
-                          disabled={submittingHost}
-                          onClick={() =>
-                            void desktopHost
-                              .pickDirectory("Select project folder", host.default_workspace || "")
-                              .then((p) => p && setHostProjInput(p))
-                              .catch(() => {})
-                          }
-                        >
-                          <FolderOpen size={14} />
-                        </button>
-                      )}
                       <button type="submit" className="btn primary" disabled={!hostProjInput.trim() || submittingHost}>
-                        <FolderPlus size={14} /> Add
+                        <FolderPlus size={14} /> Create
                       </button>
                     </div>
                     <div className="hint" style={{ marginTop: 0 }}>
-                      Creates or registers the folder under ~/.gemini/config/projects. Plain names are created
-                      under {host.default_workspace}.
+                      A plain name creates a folder in {host.default_workspace}. A path (e.g. ~/src/my-project) uses
+                      that folder, creating it if needed.
                     </div>
                   </form>
                 )}
 
                 {hostWorkspaces.length === 0 ? (
                   <div className="empty-state">
-                    No projects synced from {host.name}. Add a project here to get started.
+                    No projects on {host.name} yet. Create a project to get started.
                   </div>
                 ) : (
                   <div className="list">
@@ -295,7 +296,17 @@ export function WorkspacesView({
                       <div key={w.path} className="list-row">
                         <Folder size={16} className="faint" />
                         <div className="grow" style={{ minWidth: 0 }}>
-                          <div className="ellipsis">{w.name}</div>
+                          <div className="row" style={{ gap: 6 }}>
+                            <span className="ellipsis">{w.name}</span>
+                            {w.scanned && (
+                              <span
+                                className="tag"
+                                title="Found in a shared folder because it looks like a project. Only projects you added can be removed from this list."
+                              >
+                                Detected
+                              </span>
+                            )}
+                          </div>
                           <div className="small faint ellipsis" title={w.path}>
                             {w.path}
                           </div>
@@ -307,7 +318,7 @@ export function WorkspacesView({
                         >
                           <MessageSquarePlus size={14} />
                         </button>
-                        {host.online && (
+                        {host.online && !w.scanned && (
                           <button
                             className="icon-btn"
                             title="Remove from projects list"

@@ -6,14 +6,13 @@ import {
   Copy,
   ExternalLink,
   Folder,
-  FolderOpen,
   FolderPlus,
   FolderX,
   Laptop,
 } from "lucide-react";
 import type { TargetInfo, UserProfile, WorkspaceInfo } from "../api";
 import { ConnectGemini } from "../components/ConnectGemini";
-import { desktopHost } from "../runtime";
+import { pickProjectFolder } from "../runtime";
 
 export interface NewConversationPreset {
   target?: string;
@@ -127,6 +126,12 @@ export function NewConversationView({
     ? `${task.trim()}\n\nUse Tether MCP for this: first call ${init} with a short title.`
     : `Start ${projectLabel} on ${isCloud ? "Cloud sandbox" : target?.name}: call ${init} with a short title using Tether MCP, then ask me what to work on.`;
 
+  const choose = (val: string) => {
+    setWorkspace(val);
+    if (target) onRememberSelection(target.id, val);
+    closeMenu();
+  };
+
   const submitNewProject = async () => {
     const trimmed = newProjectName.trim();
     if (!trimmed || submittingProject) return;
@@ -137,12 +142,20 @@ export function NewConversationView({
         : target
           ? await onCreateHostProject(target.id, trimmed)
           : null;
-      if (created) {
-        const val = isCloud ? created.name : created.path;
-        setWorkspace(val);
-        if (target) onRememberSelection(target.id, val);
-        closeMenu();
-      }
+      if (created) choose(isCloud ? created.name : created.path);
+    } finally {
+      setSubmittingProject(false);
+    }
+  };
+
+  const openFolder = async () => {
+    if (!target || submittingProject) return;
+    const picked = await pickProjectFolder(target.default_workspace || "", target.os).catch(() => "");
+    if (!picked) return;
+    setSubmittingProject(true);
+    try {
+      const created = await onCreateHostProject(target.id, "", picked);
+      if (created) choose(created.path);
     } finally {
       setSubmittingProject(false);
     }
@@ -243,11 +256,7 @@ export function NewConversationView({
                             type="button"
                             key={val}
                             title={isCloud ? w.name : w.path}
-                            onClick={() => {
-                              setWorkspace(val);
-                              if (target) onRememberSelection(target.id, val);
-                              closeMenu();
-                            }}
+                            onClick={() => choose(val)}
                           >
                             <Folder size={15} />
                             <span className="grow ellipsis">{w.name}</span>
@@ -261,42 +270,24 @@ export function NewConversationView({
                     <div className="menu-section">
                       {creatingProject ? (
                         <div className="menu-form">
-                          <div className="row" style={{ gap: 4 }}>
-                            <input
-                              autoFocus
-                              className="text-input grow"
-                              placeholder={isCloud ? "Project name" : "Name or ~/path"}
-                              value={newProjectName}
-                              disabled={submittingProject}
-                              onChange={(e) => setNewProjectName(e.target.value)}
-                              onKeyDown={(e) => {
-                                if (e.key === "Enter") {
-                                  e.preventDefault();
-                                  void submitNewProject();
-                                } else if (e.key === "Escape") {
-                                  e.stopPropagation();
-                                  setCreatingProject(false);
-                                  setNewProjectName("");
-                                }
-                              }}
-                            />
-                            {isLocalHost && (
-                              <button
-                                type="button"
-                                className="icon-btn"
-                                title="Browse folder"
-                                disabled={submittingProject}
-                                onClick={() =>
-                                  void desktopHost
-                                    .pickDirectory("Select project folder", target?.default_workspace || "")
-                                    .then((p) => p && setNewProjectName(p))
-                                    .catch(() => {})
-                                }
-                              >
-                                <FolderOpen size={14} />
-                              </button>
-                            )}
-                          </div>
+                          <input
+                            autoFocus
+                            className="text-input"
+                            placeholder={isCloud ? "Project name" : "Name or ~/path"}
+                            value={newProjectName}
+                            disabled={submittingProject}
+                            onChange={(e) => setNewProjectName(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") {
+                                e.preventDefault();
+                                void submitNewProject();
+                              } else if (e.key === "Escape") {
+                                e.stopPropagation();
+                                setCreatingProject(false);
+                                setNewProjectName("");
+                              }
+                            }}
+                          />
                           <div className="row between">
                             <button
                               type="button"
@@ -320,9 +311,13 @@ export function NewConversationView({
                           </div>
                         </div>
                       ) : (
-                        <button type="button" onClick={() => setCreatingProject(true)}>
+                        <button
+                          type="button"
+                          disabled={submittingProject}
+                          onClick={() => (isLocalHost ? void openFolder() : setCreatingProject(true))}
+                        >
                           <FolderPlus size={15} />
-                          <span className="grow">New Project</span>
+                          <span className="grow">{submittingProject ? "Adding…" : isLocalHost ? "New Project…" : "New Project"}</span>
                         </button>
                       )}
                     </div>
@@ -330,12 +325,7 @@ export function NewConversationView({
                   <div className="menu-section">
                     <button
                       type="button"
-                      onClick={() => {
-                        const val = isCloud ? TEMPORARY : NO_HOST_PROJECT;
-                        setWorkspace(val);
-                        if (target) onRememberSelection(target.id, val);
-                        closeMenu();
-                      }}
+                      onClick={() => choose(isCloud ? TEMPORARY : NO_HOST_PROJECT)}
                     >
                       <FolderX size={15} />
                       <span className="grow">No Project</span>

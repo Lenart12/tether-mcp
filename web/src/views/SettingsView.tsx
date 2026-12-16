@@ -571,7 +571,7 @@ function ThisComputer({
             />
           </div>
           <div className="hint">
-            In jailed mode, file tools can only access shared folders, configured directory rules, and read-only skills/rules.
+            In jailed mode, file tools can only access shared folders, registered projects, configured directory rules, and read-only skills/rules.
           </div>
         </div>
         <label className="check" title={pinnedTitle("allow_shell")}>

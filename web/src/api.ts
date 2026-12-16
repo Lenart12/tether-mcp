@@ -40,6 +40,7 @@ export interface WorkspaceInfo {
   persistent: boolean;
   updated_at?: string;
   file_count?: number;
+  scanned?: boolean;
 }
 
 export interface WorkspaceFileEntry {
