@@ -223,6 +223,7 @@ func (b *Broker) CloseSession(ctx context.Context, userID, sessionID string) (*p
 			return nil, err
 		}
 		sess.State = "closed"
+		b.cancelSessionApprovals(userID, sess.ID)
 		b.events.Clear(sess.ID)
 		b.events.Publish(userID, protocol.UIStreamEvent{
 			Type:      "session_updated",

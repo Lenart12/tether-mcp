@@ -3,6 +3,7 @@ package broker
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -449,5 +450,140 @@ func TestManageTaskSendInputSplitCommandBlocked(t *testing.T) {
 	}
 	if err := send("~\n"); err != nil {
 		t.Fatalf("buffer not cleared after newline: %v", err)
+	}
+}
+
+func TestCommandApprovalDroppedCallCancelsPrompt(t *testing.T) {
+	b, _, u1, _, sessID := newApprovalTestBroker(t, 2*time.Second)
+
+	sseCh, unsub := b.Events().Subscribe(u1.ID)
+	defer unsub()
+
+	callCtx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := b.RunCommand(callCtx, u1.ID, protocol.RunCommandParams{
+			SessionID: sessID,
+			Command:   "rm -rf /",
+		})
+		errCh <- err
+	}()
+
+	var approvalID string
+	deadline := time.After(time.Second)
+	for approvalID == "" {
+		select {
+		case ev := <-sseCh:
+			if ev.Type == "approval_requested" {
+				if rec, ok := ev.Payload.(*safety.PendingApproval); ok && rec != nil {
+					approvalID = rec.ID
+				}
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for approval_requested")
+		}
+	}
+
+	cancel()
+
+	if err := <-errCh; !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if pending := b.Approvals().ListPending(u1.ID); len(pending) != 0 {
+		t.Fatalf("expected pending approval to be cleared after dropped call, got %+v", pending)
+	}
+
+	resolved := false
+	deadline = time.After(time.Second)
+	for !resolved {
+		select {
+		case ev := <-sseCh:
+			if ev.Type == "approval_resolved" {
+				if rec, ok := ev.Payload.(safety.PendingApproval); ok && rec.ID == approvalID && rec.Status == safety.StatusCanceled {
+					resolved = true
+				}
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for approval_resolved after canceled tool call")
+		}
+	}
+}
+
+func TestCommandApprovalSupersededByNextCommandAndSessionClose(t *testing.T) {
+	b, _, u1, _, sessID := newApprovalTestBroker(t, 40*time.Millisecond)
+
+	sseCh, unsub := b.Events().Subscribe(u1.ID)
+	defer unsub()
+
+	// 1. Trigger a timed-out (detached) pending approval.
+	if _, err := b.RunCommand(context.Background(), u1.ID, protocol.RunCommandParams{
+		SessionID: sessID,
+		Command:   "rm -rf /",
+	}); err == nil {
+		t.Fatal("expected catastrophic command to require approval")
+	}
+	pending := b.Approvals().ListPending(u1.ID)
+	if len(pending) != 1 {
+		t.Fatalf("expected 1 pending approval, got %d", len(pending))
+	}
+	firstID := pending[0].ID
+
+	// 2. Issuing a subsequent different command clears the stale detached approval.
+	if _, err := b.RunCommand(context.Background(), u1.ID, protocol.RunCommandParams{
+		SessionID: sessID,
+		Command:   "echo safe",
+	}); err != nil {
+		t.Fatalf("safe follow-up command failed: %v", err)
+	}
+	if rem := b.Approvals().ListPending(u1.ID); len(rem) != 0 {
+		t.Fatalf("expected stale approval to be cleared after next command, got %+v", rem)
+	}
+	sawFirstResolved := false
+	deadline := time.After(time.Second)
+	for !sawFirstResolved {
+		select {
+		case ev := <-sseCh:
+			if ev.Type == "approval_resolved" {
+				if rec, ok := ev.Payload.(safety.PendingApproval); ok && rec.ID == firstID {
+					sawFirstResolved = true
+				}
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for approval_resolved after next command")
+		}
+	}
+
+	// 3. Closing the session also resolves any pending approval.
+	if _, err := b.RunCommand(context.Background(), u1.ID, protocol.RunCommandParams{
+		SessionID: sessID,
+		Command:   "reboot",
+	}); err == nil {
+		t.Fatal("expected reboot to require approval")
+	}
+	pending = b.Approvals().ListPending(u1.ID)
+	if len(pending) != 1 {
+		t.Fatalf("expected 1 pending approval, got %d", len(pending))
+	}
+	secondID := pending[0].ID
+
+	if _, err := b.CloseSession(context.Background(), u1.ID, sessID); err != nil {
+		t.Fatalf("CloseSession: %v", err)
+	}
+	if rem := b.Approvals().ListPending(u1.ID); len(rem) != 0 {
+		t.Fatalf("expected approval to be cleared on session close, got %+v", rem)
+	}
+	sawSecondResolved := false
+	deadline = time.After(time.Second)
+	for !sawSecondResolved {
+		select {
+		case ev := <-sseCh:
+			if ev.Type == "approval_resolved" {
+				if rec, ok := ev.Payload.(safety.PendingApproval); ok && rec.ID == secondID {
+					sawSecondResolved = true
+				}
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for approval_resolved on session close")
+		}
 	}
 }

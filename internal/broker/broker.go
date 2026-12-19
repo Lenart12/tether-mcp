@@ -85,6 +85,7 @@ func New(st *store.Store, rt sandbox.Runtime, cfg Config) *Broker {
 		cfg:                 cfg,
 	}
 	b.hosts = NewHostHub(b)
+	b.approvals.SetOnExpired(b.publishApprovalResolved)
 	b.events.SetIdleAlertHandler(func(userID, sessionID, title, body string) {
 		b.hosts.PushDesktopNotify(userID, protocol.DesktopNotifyPayload{
 			SessionID: sessionID,
@@ -172,6 +173,7 @@ func (b *Broker) HandleTaskEvent(ev sandbox.TaskEvent) {
 
 // HandleSessionReaped notifies UI streams when the idle reaper removes a sandbox session.
 func (b *Broker) HandleSessionReaped(sess protocol.SessionInfo) {
+	b.cancelSessionApprovals(sess.UserID, sess.ID)
 	// A sleeping session keeps its queued events (notes, handoff responses) for when it wakes.
 	if sess.State != "sleeping" {
 		b.events.Clear(sess.ID)
@@ -728,15 +730,34 @@ func (b *Broker) EditFile(ctx context.Context, userID string, p protocol.EditFil
 	}
 }
 
-func (b *Broker) checkCommandApproval(ctx context.Context, userID string, sess *protocol.SessionInfo, cwd, command string) error {
-	match, hit := safety.CheckCommand(command)
-	if !hit {
-		return nil
+func (b *Broker) publishApprovalResolved(rec safety.PendingApproval) {
+	b.events.Publish(rec.UserID, protocol.UIStreamEvent{
+		Type:      "approval_resolved",
+		SessionID: rec.SessionID,
+		Payload:   rec,
+		Timestamp: time.Now().UTC(),
+	})
+}
+
+func (b *Broker) cancelSessionApprovals(userID, sessionID string) {
+	for _, rec := range b.approvals.CancelSession(userID, sessionID) {
+		b.publishApprovalResolved(rec)
 	}
+}
+
+func (b *Broker) checkCommandApproval(ctx context.Context, userID string, sess *protocol.SessionInfo, cwd, command string) error {
 	if strings.TrimSpace(cwd) == "" {
 		cwd = sess.Workspace
 	}
 	key := safety.NewApprovalKey(userID, sess.ID, sess.Target, cwd, command)
+	for _, stale := range b.approvals.CancelDetachedForSession(userID, sess.ID, key) {
+		b.publishApprovalResolved(stale)
+	}
+
+	match, hit := safety.CheckCommand(command)
+	if !hit {
+		return nil
+	}
 	if b.approvals.ConsumeApproved(key) {
 		return nil
 	}
@@ -780,8 +801,12 @@ func (b *Broker) checkCommandApproval(ctx context.Context, userID string, sess *
 		}
 		return fmt.Errorf("command requires approval in Tether (id=%s, reason: %s). Ask the user to approve it in Tether, then re-run the identical command.", rec.ID, match.Reason)
 	case <-ctx.Done():
+		if canceled, ok := b.approvals.CancelWaiter(rec.ID, ch); ok && canceled != nil {
+			b.publishApprovalResolved(*canceled)
+		}
 		return ctx.Err()
 	case <-timer.C:
+		b.approvals.Unwait(rec.ID, ch)
 		return fmt.Errorf("command requires approval in Tether (id=%s, reason: %s). Ask the user to approve it in Tether, then re-run the identical command.", rec.ID, match.Reason)
 	}
 }

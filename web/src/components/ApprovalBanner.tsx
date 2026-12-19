@@ -1,6 +1,15 @@
-import { useState } from "react";
-import { ShieldAlert } from "lucide-react";
+import { useEffect, useState } from "react";
+import { ChevronDown, ChevronUp, ShieldAlert } from "lucide-react";
 import type { PendingApproval } from "../api";
+
+function formatRemaining(expiresAt: string, nowMs: number): string | null {
+  const target = Date.parse(expiresAt);
+  if (Number.isNaN(target)) return null;
+  const secs = Math.max(0, Math.ceil((target - nowMs) / 1000));
+  const mins = Math.floor(secs / 60);
+  const rem = secs % 60;
+  return `${mins}:${rem.toString().padStart(2, "0")}`;
+}
 
 export function ApprovalBanner({
   approvals,
@@ -12,6 +21,16 @@ export function ApprovalBanner({
   onDeny: (id: string) => Promise<void>;
 }) {
   const [busyIds, setBusyIds] = useState<Record<string, boolean>>({});
+  const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
+  const [minimizedIds, setMinimizedIds] = useState<Record<string, boolean>>({});
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (approvals.length === 0) return;
+    setNowMs(Date.now());
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [approvals.length]);
 
   if (approvals.length === 0) return null;
 
@@ -29,54 +48,76 @@ export function ApprovalBanner({
   };
 
   return (
-    <div
-      className="stack"
-      style={{
-        padding: "8px 16px 0",
-        flexShrink: 0,
-      }}
-    >
+    <div className="approval-stack">
       {approvals.map((item) => {
         const busy = Boolean(busyIds[item.id]);
+        const minimized = Boolean(minimizedIds[item.id]);
+        const expanded = Boolean(expandedIds[item.id]);
+        const isLong = item.command.length > 220 || item.command.split("\n").length > 3;
+        const remaining = formatRemaining(item.expires_at, nowMs);
+
         return (
-          <div key={item.id} className="banner" role="alert">
-            <ShieldAlert size={16} />
-            <div className="grow stack" style={{ gap: 2 }}>
-              <div className="row wrap" style={{ gap: 6 }}>
+          <div key={item.id} className="banner approval-banner" role="alert">
+            <div className="approval-head">
+              <div className="approval-meta">
+                <ShieldAlert size={16} />
                 <strong>Command approval required</strong>
-                <span className="muted small">{item.reason}</span>
+                <span className="muted small approval-reason">{item.reason}</span>
+                {remaining && (
+                  <span className="approval-timer" title="Time remaining before this approval expires">
+                    {remaining}
+                  </span>
+                )}
               </div>
-              <div className="row wrap" style={{ gap: 6 }}>
-                <code
-                  className="code-pill"
-                  style={{
-                    maxWidth: "100%",
-                    overflowX: "auto",
-                    whiteSpace: "pre-wrap",
-                    wordBreak: "break-all",
-                  }}
+              <div className="approval-actions">
+                <button
+                  type="button"
+                  className="btn ghost small"
+                  title={minimized ? "Show command" : "Hide command"}
+                  onClick={() => setMinimizedIds((prev) => ({ ...prev, [item.id]: !prev[item.id] }))}
                 >
-                  {item.command}
-                </code>
-                {item.cwd && <span className="faint small mono">{item.cwd}</span>}
+                  {minimized ? <ChevronDown size={13} /> : <ChevronUp size={13} />}
+                  {minimized ? "Show" : "Hide"}
+                </button>
+                <button
+                  type="button"
+                  className="btn primary small"
+                  disabled={busy}
+                  onClick={() => void runAction(item.id, onApprove)}
+                >
+                  Approve
+                </button>
+                <button
+                  type="button"
+                  className="btn danger small"
+                  disabled={busy}
+                  onClick={() => void runAction(item.id, onDeny)}
+                >
+                  Deny
+                </button>
               </div>
             </div>
-            <div className="row" style={{ flexShrink: 0, gap: 6 }}>
-              <button
-                className="btn primary small"
-                disabled={busy}
-                onClick={() => void runAction(item.id, onApprove)}
-              >
-                Approve
-              </button>
-              <button
-                className="btn danger small"
-                disabled={busy}
-                onClick={() => void runAction(item.id, onDeny)}
-              >
-                Deny
-              </button>
-            </div>
+            {!minimized && (
+              <div className="approval-body">
+                <pre className={`approval-cmd${expanded ? " expanded" : ""}`}>
+                  <code>{item.command}</code>
+                </pre>
+                {(item.cwd || isLong) && (
+                  <div className="approval-foot">
+                    {item.cwd ? <span className="faint small mono ellipsis">{item.cwd}</span> : <span />}
+                    {isLong && (
+                      <button
+                        type="button"
+                        className="link-btn small"
+                        onClick={() => setExpandedIds((prev) => ({ ...prev, [item.id]: !prev[item.id] }))}
+                      >
+                        {expanded ? "Collapse command" : "Show full command"}
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         );
       })}

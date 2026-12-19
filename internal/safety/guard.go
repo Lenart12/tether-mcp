@@ -136,6 +136,8 @@ const (
 	StatusPending  ApprovalStatus = "pending"
 	StatusApproved ApprovalStatus = "approved"
 	StatusDenied   ApprovalStatus = "denied"
+	StatusExpired  ApprovalStatus = "expired"
+	StatusCanceled ApprovalStatus = "canceled"
 )
 
 // ApprovalKey uniquely scopes an approval to a user, session, target, cwd, and command.
@@ -183,6 +185,7 @@ type approvalEntry struct {
 	key      ApprovalKey
 	approval PendingApproval
 	waiters  []chan ApprovalStatus
+	timer    *time.Timer
 }
 
 // ApprovalManager stores and coordinates server-side command approvals.
@@ -192,6 +195,7 @@ type ApprovalManager struct {
 	maxEntries int
 	byKey      map[ApprovalKey]*approvalEntry
 	byID       map[string]*approvalEntry
+	onExpired  func(PendingApproval)
 }
 
 // NewApprovalManager creates an ApprovalManager with the given TTL.
@@ -208,21 +212,30 @@ func NewApprovalManager(ttl time.Duration) *ApprovalManager {
 	}
 }
 
+// SetOnExpired registers a callback invoked whenever a pending approval expires or is evicted.
+func (m *ApprovalManager) SetOnExpired(fn func(PendingApproval)) {
+	m.mu.Lock()
+	m.onExpired = fn
+	m.mu.Unlock()
+}
+
 // ConsumeApproved checks for a non-expired approved entry matching key, deletes it
 // (single-use), and returns true if found.
 func (m *ApprovalManager) ConsumeApproved(key ApprovalKey) bool {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	m.pruneLocked(time.Now())
+	expired := m.pruneLocked(time.Now())
+	cb := m.onExpired
 
 	entry, ok := m.byKey[key]
 	if !ok || entry.approval.Status != StatusApproved {
+		m.mu.Unlock()
+		notifyExpired(cb, expired)
 		return false
 	}
 
-	delete(m.byKey, key)
-	delete(m.byID, entry.approval.ID)
+	m.deleteEntryLocked(entry)
+	m.mu.Unlock()
+	notifyExpired(cb, expired)
 	return true
 }
 
@@ -230,10 +243,10 @@ func (m *ApprovalManager) ConsumeApproved(key ApprovalKey) bool {
 // and returns the approval metadata plus a channel that receives the final status.
 func (m *ApprovalManager) Request(key ApprovalKey, command string, match Match) (*PendingApproval, <-chan ApprovalStatus) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 
 	now := time.Now()
-	m.pruneLocked(now)
+	expired := m.pruneLocked(now)
+	cb := m.onExpired
 
 	if existing, ok := m.byKey[key]; ok {
 		switch existing.approval.Status {
@@ -241,19 +254,25 @@ func (m *ApprovalManager) Request(key ApprovalKey, command string, match Match) 
 			ch := make(chan ApprovalStatus, 1)
 			existing.waiters = append(existing.waiters, ch)
 			cp := existing.approval
+			m.mu.Unlock()
+			notifyExpired(cb, expired)
 			return &cp, ch
 		case StatusApproved:
 			ch := make(chan ApprovalStatus, 1)
 			ch <- StatusApproved
 			close(ch)
 			cp := existing.approval
+			m.mu.Unlock()
+			notifyExpired(cb, expired)
 			return &cp, ch
 		default:
 			m.deleteEntryLocked(existing)
 		}
 	}
 
-	m.evictOverflowLocked(key.UserID)
+	if evicted, ok := m.evictOverflowLocked(key.UserID); ok {
+		expired = append(expired, evicted)
+	}
 
 	id := newApprovalID()
 	ch := make(chan ApprovalStatus, 1)
@@ -274,56 +293,158 @@ func (m *ApprovalManager) Request(key ApprovalKey, command string, match Match) 
 		},
 		waiters: []chan ApprovalStatus{ch},
 	}
+	entry.timer = time.AfterFunc(m.ttl, func() {
+		m.expireEntry(entry)
+	})
 
 	m.byKey[key] = entry
 	m.byID[id] = entry
 
 	cp := entry.approval
+	m.mu.Unlock()
+	notifyExpired(cb, expired)
 	return &cp, ch
+}
+
+// Unwait detaches a waiting channel from a pending approval (e.g., when an in-call wait times out)
+// while leaving the approval pending for retry.
+func (m *ApprovalManager) Unwait(id string, ch <-chan ApprovalStatus) {
+	m.mu.Lock()
+	if entry, ok := m.byID[id]; ok {
+		removeWaiterLocked(entry, ch)
+	}
+	m.mu.Unlock()
+}
+
+// CancelWaiter detaches ch from a pending approval; if no other waiters remain on it,
+// the pending approval is canceled and returned.
+func (m *ApprovalManager) CancelWaiter(id string, ch <-chan ApprovalStatus) (*PendingApproval, bool) {
+	m.mu.Lock()
+	entry, ok := m.byID[id]
+	if !ok {
+		m.mu.Unlock()
+		return nil, false
+	}
+	removeWaiterLocked(entry, ch)
+	if entry.approval.Status != StatusPending || len(entry.waiters) > 0 {
+		m.mu.Unlock()
+		return nil, false
+	}
+	entry.approval.Status = StatusCanceled
+	cp := entry.approval
+	m.deleteEntryLocked(entry)
+	m.mu.Unlock()
+	return &cp, true
+}
+
+// CancelDetachedForSession cancels any pending approvals for (userID, sessionID) that have
+// no active in-call waiter and do not match exceptKey.
+func (m *ApprovalManager) CancelDetachedForSession(userID, sessionID string, exceptKey ApprovalKey) []PendingApproval {
+	m.mu.Lock()
+	expired := m.pruneLocked(time.Now())
+	cb := m.onExpired
+
+	var canceled []PendingApproval
+	for _, entry := range m.byID {
+		if entry.approval.UserID != userID || entry.approval.SessionID != sessionID {
+			continue
+		}
+		if entry.approval.Status != StatusPending || len(entry.waiters) > 0 || entry.key == exceptKey {
+			continue
+		}
+		entry.approval.Status = StatusCanceled
+		canceled = append(canceled, entry.approval)
+		m.deleteEntryLocked(entry)
+	}
+	m.mu.Unlock()
+	notifyExpired(cb, expired)
+	return canceled
+}
+
+// CancelSession cancels all pending approvals for (userID, sessionID) and wakes any waiters.
+func (m *ApprovalManager) CancelSession(userID, sessionID string) []PendingApproval {
+	m.mu.Lock()
+	expired := m.pruneLocked(time.Now())
+	cb := m.onExpired
+
+	var canceled []PendingApproval
+	for _, entry := range m.byID {
+		if entry.approval.UserID != userID || entry.approval.SessionID != sessionID {
+			continue
+		}
+		if entry.approval.Status != StatusPending {
+			continue
+		}
+		entry.approval.Status = StatusCanceled
+		closeWaiters(entry)
+		canceled = append(canceled, entry.approval)
+		m.deleteEntryLocked(entry)
+	}
+	m.mu.Unlock()
+	notifyExpired(cb, expired)
+	return canceled
 }
 
 // Approve marks a pending approval owned by userID as approved and wakes waiters.
 func (m *ApprovalManager) Approve(userID, id string) (*PendingApproval, error) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 
 	now := time.Now()
-	m.pruneLocked(now)
+	expired := m.pruneLocked(now)
+	cb := m.onExpired
 
 	entry, ok := m.byID[id]
 	if !ok {
+		m.mu.Unlock()
+		notifyExpired(cb, expired)
 		return nil, ErrApprovalNotFound
 	}
 	if entry.approval.UserID != userID {
+		m.mu.Unlock()
+		notifyExpired(cb, expired)
 		return nil, ErrForbidden
 	}
 	if entry.approval.Status != StatusPending {
+		m.mu.Unlock()
+		notifyExpired(cb, expired)
 		return nil, ErrNotPending
 	}
 
+	if entry.timer != nil {
+		entry.timer.Stop()
+		entry.timer = nil
+	}
 	entry.approval.Status = StatusApproved
 	entry.approval.ExpiresAt = now.Add(m.ttl)
 	notifyWaiters(entry, StatusApproved)
 
 	cp := entry.approval
+	m.mu.Unlock()
+	notifyExpired(cb, expired)
 	return &cp, nil
 }
 
 // Deny marks a pending approval owned by userID as denied, removes it, and wakes waiters.
 func (m *ApprovalManager) Deny(userID, id string) (*PendingApproval, error) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 
-	m.pruneLocked(time.Now())
+	expired := m.pruneLocked(time.Now())
+	cb := m.onExpired
 
 	entry, ok := m.byID[id]
 	if !ok {
+		m.mu.Unlock()
+		notifyExpired(cb, expired)
 		return nil, ErrApprovalNotFound
 	}
 	if entry.approval.UserID != userID {
+		m.mu.Unlock()
+		notifyExpired(cb, expired)
 		return nil, ErrForbidden
 	}
 	if entry.approval.Status != StatusPending {
+		m.mu.Unlock()
+		notifyExpired(cb, expired)
 		return nil, ErrNotPending
 	}
 
@@ -332,15 +453,17 @@ func (m *ApprovalManager) Deny(userID, id string) (*PendingApproval, error) {
 	m.deleteEntryLocked(entry)
 
 	cp := entry.approval
+	m.mu.Unlock()
+	notifyExpired(cb, expired)
 	return &cp, nil
 }
 
 // ListPending prunes expired entries and returns all pending approvals for userID.
 func (m *ApprovalManager) ListPending(userID string) []PendingApproval {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 
-	m.pruneLocked(time.Now())
+	expired := m.pruneLocked(time.Now())
+	cb := m.onExpired
 
 	out := make([]PendingApproval, 0)
 	for _, entry := range m.byID {
@@ -348,6 +471,9 @@ func (m *ApprovalManager) ListPending(userID string) []PendingApproval {
 			out = append(out, entry.approval)
 		}
 	}
+	m.mu.Unlock()
+	notifyExpired(cb, expired)
+
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].CreatedAt.Equal(out[j].CreatedAt) {
 			return out[i].ID < out[j].ID
@@ -357,18 +483,43 @@ func (m *ApprovalManager) ListPending(userID string) []PendingApproval {
 	return out
 }
 
-func (m *ApprovalManager) pruneLocked(now time.Time) {
+func (m *ApprovalManager) expireEntry(target *approvalEntry) {
+	m.mu.Lock()
+	cur, ok := m.byID[target.approval.ID]
+	if !ok || cur != target || cur.approval.Status != StatusPending {
+		m.mu.Unlock()
+		return
+	}
+	cur.approval.Status = StatusExpired
+	cp := cur.approval
+	closeWaiters(cur)
+	m.deleteEntryLocked(cur)
+	cb := m.onExpired
+	m.mu.Unlock()
+
+	if cb != nil {
+		cb(cp)
+	}
+}
+
+func (m *ApprovalManager) pruneLocked(now time.Time) []PendingApproval {
+	var expired []PendingApproval
 	for _, entry := range m.byID {
 		if !now.Before(entry.approval.ExpiresAt) {
+			if entry.approval.Status == StatusPending {
+				entry.approval.Status = StatusExpired
+				expired = append(expired, entry.approval)
+			}
 			closeWaiters(entry)
 			m.deleteEntryLocked(entry)
 		}
 	}
+	return expired
 }
 
 // evictOverflowLocked drops userID's oldest entry once that user hits the cap,
 // so one user can't evict another user's approvals.
-func (m *ApprovalManager) evictOverflowLocked(userID string) {
+func (m *ApprovalManager) evictOverflowLocked(userID string) (PendingApproval, bool) {
 	var oldest *approvalEntry
 	count := 0
 	for _, entry := range m.byID {
@@ -381,14 +532,44 @@ func (m *ApprovalManager) evictOverflowLocked(userID string) {
 		}
 	}
 	if count >= m.maxEntries {
+		var evicted PendingApproval
+		wasPending := oldest.approval.Status == StatusPending
+		if wasPending {
+			oldest.approval.Status = StatusExpired
+			evicted = oldest.approval
+		}
 		closeWaiters(oldest)
 		m.deleteEntryLocked(oldest)
+		return evicted, wasPending
 	}
+	return PendingApproval{}, false
 }
 
 func (m *ApprovalManager) deleteEntryLocked(entry *approvalEntry) {
+	if entry.timer != nil {
+		entry.timer.Stop()
+		entry.timer = nil
+	}
 	delete(m.byKey, entry.key)
 	delete(m.byID, entry.approval.ID)
+}
+
+func removeWaiterLocked(entry *approvalEntry, target <-chan ApprovalStatus) {
+	for i, ch := range entry.waiters {
+		if ch == target {
+			entry.waiters = append(entry.waiters[:i], entry.waiters[i+1:]...)
+			return
+		}
+	}
+}
+
+func notifyExpired(cb func(PendingApproval), list []PendingApproval) {
+	if cb == nil {
+		return
+	}
+	for _, item := range list {
+		cb(item)
+	}
 }
 
 func notifyWaiters(entry *approvalEntry, status ApprovalStatus) {

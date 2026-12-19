@@ -80,6 +80,28 @@ export default function App() {
   const [handoffs, setHandoffs] = useState<HandoffCard[]>([]);
   const [approvals, setApprovals] = useState<PendingApproval[]>([]);
 
+  useEffect(() => {
+    if (approvals.length === 0) return;
+    const now = Date.now();
+    let earliest = Infinity;
+    for (const a of approvals) {
+      const exp = Date.parse(a.expires_at);
+      if (!Number.isNaN(exp) && exp < earliest) earliest = exp;
+    }
+    if (!Number.isFinite(earliest)) return;
+    const delay = Math.max(0, earliest - now) + 250;
+    const timer = window.setTimeout(() => {
+      const cutoff = Date.now();
+      setApprovals((prev) =>
+        prev.filter((a) => {
+          const exp = Date.parse(a.expires_at);
+          return Number.isNaN(exp) || exp > cutoff;
+        }),
+      );
+    }, delay);
+    return () => window.clearTimeout(timer);
+  }, [approvals]);
+
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
   const [newPreset, setNewPreset] = useState<NewConversationPreset>({});
   const [timeline, setTimeline] = useState<SessionTimeline | null>(null);

@@ -364,3 +364,73 @@ func TestApprovalManager_ConcurrentAccess(t *testing.T) {
 
 	wg.Wait()
 }
+
+func TestApprovalManager_ActiveExpiryCallback(t *testing.T) {
+	mgr := NewApprovalManager(40 * time.Millisecond)
+	expiredCh := make(chan PendingApproval, 1)
+	mgr.SetOnExpired(func(p PendingApproval) {
+		expiredCh <- p
+	})
+
+	key := NewApprovalKey("user-1", "sess-1", "laptop", "/work", "reboot")
+	p, ch := mgr.Request(key, "reboot", Match{RuleID: "power-control", Reason: "reboot"})
+
+	select {
+	case exp := <-expiredCh:
+		if exp.ID != p.ID || exp.Status != StatusExpired {
+			t.Fatalf("unexpected expired payload: %+v", exp)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for active OnExpired callback")
+	}
+
+	select {
+	case _, ok := <-ch:
+		if ok {
+			t.Fatal("expected waiter channel to close on expiry")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("waiter channel did not close on expiry")
+	}
+}
+
+func TestApprovalManager_CancelWaiterAndDetached(t *testing.T) {
+	mgr := NewApprovalManager(time.Minute)
+	key1 := NewApprovalKey("user-1", "sess-1", "laptop", "/work", "rm -rf /")
+	key2 := NewApprovalKey("user-1", "sess-1", "laptop", "/work", "reboot")
+
+	// Shared pending approval with two waiters: canceling one keeps it pending until the second leaves.
+	p1, ch1 := mgr.Request(key1, "rm -rf /", Match{RuleID: "rm-root", Reason: "danger"})
+	_, ch2 := mgr.Request(key1, "rm -rf /", Match{RuleID: "rm-root", Reason: "danger"})
+
+	if _, canceled := mgr.CancelWaiter(p1.ID, ch1); canceled {
+		t.Fatal("expected CancelWaiter not to cancel while another waiter remains")
+	}
+	if got, canceled := mgr.CancelWaiter(p1.ID, ch2); !canceled || got == nil || got.Status != StatusCanceled {
+		t.Fatalf("expected CancelWaiter to cancel when last waiter leaves, got %+v (%v)", got, canceled)
+	}
+	if list := mgr.ListPending("user-1"); len(list) != 0 {
+		t.Fatalf("ListPending = %d, want 0", len(list))
+	}
+
+	// Detached entry is superseded by CancelDetachedForSession while awaited entry is kept.
+	pDetached, chDet := mgr.Request(key1, "rm -rf /", Match{RuleID: "rm-root", Reason: "danger"})
+	mgr.Unwait(pDetached.ID, chDet)
+	pActive, _ := mgr.Request(key2, "reboot", Match{RuleID: "power-control", Reason: "reboot"})
+
+	otherKey := NewApprovalKey("user-1", "sess-1", "laptop", "/work", "echo ok")
+	canceled := mgr.CancelDetachedForSession("user-1", "sess-1", otherKey)
+	if len(canceled) != 1 || canceled[0].ID != pDetached.ID {
+		t.Fatalf("CancelDetachedForSession = %+v, want only %s", canceled, pDetached.ID)
+	}
+	remaining := mgr.ListPending("user-1")
+	if len(remaining) != 1 || remaining[0].ID != pActive.ID {
+		t.Fatalf("remaining pending = %+v, want only active %s", remaining, pActive.ID)
+	}
+
+	// CancelSession cancels everything in the session.
+	sessCanceled := mgr.CancelSession("user-1", "sess-1")
+	if len(sessCanceled) != 1 || sessCanceled[0].ID != pActive.ID {
+		t.Fatalf("CancelSession = %+v, want %s", sessCanceled, pActive.ID)
+	}
+}

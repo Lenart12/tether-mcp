@@ -75,8 +75,17 @@ function ToolCallRow({
 }) {
   const [expanded, setExpanded] = useState(false);
   const args = useMemo(() => safeParseArgs(call.arguments), [call.arguments]);
+  const approvalOutcome = call.is_error ? classifyApprovalError(call.output || "") : null;
   const chevron = <ChevronRight size={13} className={`chev ${expanded ? "open" : ""}`} />;
-  const error = call.is_error && <span className="tool-error">Failed</span>;
+  const error =
+    call.is_error &&
+    (approvalOutcome === "unapproved" ? (
+      <span className="tag amber">Unapproved</span>
+    ) : approvalOutcome === "denied" ? (
+      <span className="tag red">Denied</span>
+    ) : (
+      <span className="tool-error">Failed</span>
+    ));
   const errorToggle = call.is_error && (
     <button className="tool-diff" title="Show error" aria-expanded={expanded} onClick={() => setExpanded((v) => !v)}>
       {error}
@@ -194,7 +203,7 @@ function ToolCallRow({
     return (
       <div className="tool-row">
         <div className="tool-head">
-          <span className="tool-verb">{verb}</span>
+          <span className="tool-verb">{approvalOutcome ? "Blocked" : verb}</span>
           <button className="tool-target" title={command || taskId} onClick={() => onOpenTask(taskId || undefined)}>
             {command || "background task"}
           </button>
@@ -203,10 +212,11 @@ function ToolCallRow({
             <span className="muted">Stopped</span>
           ) : snap && snap.state !== "running" && snap.exit_code ? (
             <span className="tool-error">Exit code {snap.exit_code}</span>
-          ) : (
-            error
-          )}
+          ) : call.is_error ? (
+            errorToggle
+          ) : null}
         </div>
+        {errorDetail}
       </div>
     );
   }
@@ -217,11 +227,11 @@ function ToolCallRow({
   let cmdCwd = "";
   let body = call.output || (call.running ? "Running…" : "No output");
   if (call.tool_name === "run_command") {
-    verb = call.running ? "Running" : "Ran";
+    verb = call.running ? "Running" : approvalOutcome ? "Blocked" : "Ran";
     target = String(args.command || "");
     const parsed = parseCommandOutput(call.output || "");
     cmdCwd = parsed.cwd || String(args.cwd || "");
-    exitCode = parsed.exitCode ?? (call.is_error ? 1 : 0);
+    exitCode = approvalOutcome ? 0 : (parsed.exitCode ?? (call.is_error ? 1 : 0));
     body = parsed.body || (call.running ? "Running…" : "No output");
   } else if (call.tool_name === "read_skill") {
     verb = "Read skill";
@@ -241,6 +251,8 @@ function ToolCallRow({
         )}
         {call.running ? (
           <span className="dot green pulse" title="running" />
+        ) : approvalOutcome ? (
+          error
         ) : exitCode !== 0 ? (
           <span className="tool-error">Exit code {exitCode}</span>
         ) : (
@@ -256,6 +268,14 @@ function ToolCallRow({
       </Collapse>
     </div>
   );
+}
+
+function classifyApprovalError(raw: string): "denied" | "unapproved" | null {
+  if (/command denied by user in Tether/i.test(raw)) return "denied";
+  if (/command requires approval in Tether|command approval expired|command approval was already consumed or expired/i.test(raw)) {
+    return "unapproved";
+  }
+  return null;
 }
 
 function shortHome(cwd: string): string {
