@@ -1,3 +1,5 @@
+//go:build desktop
+
 package main
 
 import (
@@ -28,6 +30,8 @@ import (
 	"github.com/Lenart12/tether-mcp/internal/version"
 	"github.com/Lenart12/tether-mcp/web"
 )
+
+const desktopBuild = true
 
 //go:embed assets/icon-64.png
 var tetherTrayIconPNG []byte
@@ -298,6 +302,7 @@ func runDesktopUI(appCtx context.Context, appCancel context.CancelFunc, client *
 		return fmt.Errorf("load embedded web UI: %w", err)
 	}
 	bridge := newHostBridge(appCtx, appCancel, client, rt, cfgMgr, logger)
+	hostagent.ConfigureOSNotifications(tetherWindowIconPNG, bridge.ShowWindow)
 	trayIcon := tetherTrayIconPNG
 	if runtime.GOOS == "windows" {
 		trayIcon = tetherTrayIconICO

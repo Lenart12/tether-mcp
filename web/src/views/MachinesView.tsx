@@ -111,6 +111,9 @@ export function MachinesView({
                   <Copy size={12} /> Copy
                 </button>
               </div>
+              <p className="small muted" style={{ marginTop: 6 }}>
+                Or run <code className="code-pill">tether-host --setup</code> for guided headless setup.
+              </p>
             </details>
           </div>
         )}

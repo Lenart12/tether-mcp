@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -58,6 +59,7 @@ func main() {
 	dataDir := flag.String("data-dir", envOr("TETHER_DATA_DIR", ""), "Data directory for --standalone SQLite database (default ~/.config/tether-host/standalone-data)")
 	allowedEmail := flag.String("allowed-email", envOr("TETHER_ALLOWED_EMAILS", ""), "Comma-separated allowed emails when using Google OIDC in --standalone mode")
 	installShortcut := flag.Bool("install-desktop", false, "Install Linux .desktop launcher & icon and exit")
+	runSetup := flag.Bool("setup", false, "Run interactive CLI setup wizard to configure tether-host")
 	showVersion := flag.Bool("version", false, "Print version information and exit")
 	flag.Parse()
 
@@ -133,6 +135,18 @@ func main() {
 		envSet["allow_shell"] = true
 		envVals.AllowShell = v == "1" || strings.EqualFold(v, "true")
 	}
+	if v, ok := os.LookupEnv("TETHER_HOST_STANDALONE"); ok && strings.TrimSpace(v) != "" {
+		envSet["standalone"] = true
+		envVals.Standalone = v == "1" || strings.EqualFold(v, "true")
+	}
+	if v, ok := os.LookupEnv("TETHER_LISTEN_ADDR"); ok && strings.TrimSpace(v) != "" {
+		envSet["standalone_listen"] = true
+		envVals.StandaloneListen = strings.TrimSpace(v)
+	}
+	if v, ok := os.LookupEnv("TETHER_PUBLIC_URL"); ok && strings.TrimSpace(v) != "" {
+		envSet["standalone_public_url"] = true
+		envVals.StandalonePublicURL = strings.TrimSpace(v)
+	}
 
 	// Collect explicitly passed CLI flag overrides (CLI > Env > config.json > defaults).
 	cliOverrides := map[string]bool{}
@@ -182,6 +196,15 @@ func main() {
 		case "allow-shell":
 			cliOverrides["allow_shell"] = true
 			cliVals.AllowShell = *allowShellFlag
+		case "standalone":
+			cliOverrides["standalone"] = true
+			cliVals.Standalone = *standalone
+		case "listen":
+			cliOverrides["standalone_listen"] = true
+			cliVals.StandaloneListen = strings.TrimSpace(*listenAddr)
+		case "public-url":
+			cliOverrides["standalone_public_url"] = true
+			cliVals.StandalonePublicURL = strings.TrimSpace(*publicURL)
 		}
 	})
 
@@ -191,6 +214,45 @@ func main() {
 		os.Exit(1)
 	}
 	eff := cfgMgr.Effective()
+	headless := *noUI || !desktopBuild
+	activePairCode := *pairCode
+
+	if *runSetup {
+		res, sErr := runInteractiveSetupWithOptions(os.Stdin, os.Stdout, cfgMgr, true)
+		if sErr != nil {
+			if errors.Is(sErr, errSetupAborted) {
+				fmt.Fprintln(os.Stderr, "\nSetup canceled; no changes were saved.")
+				os.Exit(1)
+			}
+			logger.Error("setup failed", "err", sErr)
+			os.Exit(1)
+		}
+		if activePairCode == "" && res.PairingCode != "" {
+			activePairCode = res.PairingCode
+		}
+		if !res.StartNow {
+			return
+		}
+		eff = cfgMgr.Effective()
+	} else if headless && !eff.Standalone && strings.TrimSpace(eff.BrokerURL) == "" {
+		if !isInteractiveTerminal(os.Stdin) {
+			logger.Error("tether-host is not configured: pass --broker <url> (or --standalone), or run interactively with --setup")
+			os.Exit(1)
+		}
+		res, sErr := runInteractiveSetupWithOptions(os.Stdin, os.Stdout, cfgMgr, false)
+		if sErr != nil {
+			if errors.Is(sErr, errSetupAborted) {
+				fmt.Fprintln(os.Stderr, "\nSetup canceled; no changes were saved.")
+				os.Exit(1)
+			}
+			logger.Error("setup failed", "err", sErr)
+			os.Exit(1)
+		}
+		if activePairCode == "" && res.PairingCode != "" {
+			activePairCode = res.PairingCode
+		}
+		eff = cfgMgr.Effective()
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -199,7 +261,7 @@ func main() {
 	client, err := hostagent.NewClient(hostagent.Config{
 		BrokerURL:        eff.BrokerURL,
 		AllowInsecureWS:  eff.AllowInsecureWS,
-		PairingCode:      *pairCode,
+		PairingCode:      activePairCode,
 		UserEmail:        *email,
 		HostName:         eff.HostName,
 		IdentityPath:     *identityPath,
@@ -209,7 +271,7 @@ func main() {
 		SecurityMode:     eff.SecurityMode,
 		AllowShell:       &allowShell,
 		DirectoryRules:   eff.DirectoryRules,
-		Interactive:      !*noUI,
+		Interactive:      !headless,
 		OnStatusChange: func(status, msg string) {
 			logger.Info("host tunnel status", "status", status, "message", msg)
 		},
@@ -219,11 +281,16 @@ func main() {
 		os.Exit(1)
 	}
 
-	if *standalone {
+	explicitStandalone := *standalone && (cliOverrides["standalone"] || envSet["standalone"])
+	if explicitStandalone || (headless && eff.Standalone) {
+		effListen := strings.TrimSpace(eff.StandaloneListen)
+		if effListen == "" {
+			effListen = "127.0.0.1:8787"
+		}
 		defer client.Executor().StopAllTasks()
 		if err := runStandalone(ctx, stop, client, standaloneOptions{
-			ListenAddr:    *listenAddr,
-			PublicURL:     *publicURL,
+			ListenAddr:    effListen,
+			PublicURL:     eff.StandalonePublicURL,
 			DataDir:       *dataDir,
 			AllowedEmails: splitCSV(*allowedEmail),
 		}, logger); err != nil {
@@ -244,13 +311,13 @@ func main() {
 		"version", version.Version,
 		"host_id", client.Identity().HostID,
 		"broker", eff.BrokerURL,
-		"headless", *noUI,
+		"headless", headless,
 		"sleep_mode", eff.SleepMode,
 		"security_mode", eff.SecurityMode,
 		"allow_shell", eff.AllowShell,
 	)
 
-	if *noUI {
+	if headless {
 		go rt.RunBackground(ctx)
 		client.Run(ctx)
 		logger.Info("tether-host stopped")
