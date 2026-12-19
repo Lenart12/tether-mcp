@@ -193,6 +193,7 @@ func extractPDF(ctx context.Context, path string, limits Limits) (string, error)
 	defer cancel()
 
 	cmd := exec.CommandContext(cmdCtx, bin, "-layout", path, "-")
+	hideSubprocessWindow(cmd)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return "", fmt.Errorf("pdftotext stdout pipe: %w", err)

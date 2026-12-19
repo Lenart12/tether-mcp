@@ -973,39 +973,5 @@ func sendOSNotification(n protocol.DesktopNotifyPayload) {
 	}
 	body := strings.TrimSpace(n.Body)
 	slog.Info("desktop notification", "title", title, "body", body, "level", n.Level)
-
-	switch runtime.GOOS {
-	case "linux":
-		if path, err := exec.LookPath("notify-send"); err == nil {
-			timeoutMs := "8000"
-			if strings.EqualFold(n.Level, "attention") || strings.EqualFold(n.Level, "warning") {
-				timeoutMs = "12000"
-			}
-			startAndReap(exec.Command(path, "-u", "normal", "-t", timeoutMs, "-a", "Tether", "-i", "tether-host", "-h", "string:desktop-entry:tether-host", "--", title, body))
-		}
-	case "darwin":
-		if path, err := exec.LookPath("osascript"); err == nil {
-			cmd := exec.Command(path,
-				"-e", "on run argv",
-				"-e", "display notification item 1 of argv with title item 2 of argv",
-				"-e", "end run",
-				"--", body, title,
-			)
-			startAndReap(cmd)
-		}
-	case "windows":
-		if path, err := exec.LookPath("powershell"); err == nil {
-			// Toasts need a registered AppUserModelID; borrow PowerShell's so they aren't silently dropped.
-			ps := `$null=[Windows.UI.Notifications.ToastNotificationManager,Windows.UI.Notifications,ContentType=WindowsRuntime];` +
-				`$x=[Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent(1);$t=$x.GetElementsByTagName('text');` +
-				`$null=$t.Item(0).AppendChild($x.CreateTextNode($env:TETHER_NOTIFY_TITLE));$null=$t.Item(1).AppendChild($x.CreateTextNode($env:TETHER_NOTIFY_BODY));` +
-				`[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe').Show([Windows.UI.Notifications.ToastNotification]::new($x))`
-			cmd := exec.Command(path, "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps)
-			cmd.Env = append(os.Environ(),
-				"TETHER_NOTIFY_TITLE="+title,
-				"TETHER_NOTIFY_BODY="+body,
-			)
-			startAndReap(cmd)
-		}
-	}
+	sendPlatformNotification(title, body, n.Level)
 }

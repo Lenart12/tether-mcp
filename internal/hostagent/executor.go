@@ -752,6 +752,7 @@ func extractDocumentSubprocess(ctx context.Context, path string) (string, error)
 	defer cancel()
 
 	cmd := exec.CommandContext(subCtx, exe, "__extract", path)
+	hideSubprocessWindow(cmd)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr

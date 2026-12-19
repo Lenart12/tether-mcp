@@ -7,6 +7,8 @@ import (
 	"syscall"
 )
 
+func hideSubprocessWindow(_ *exec.Cmd) {}
+
 func setProcessGroup(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 }

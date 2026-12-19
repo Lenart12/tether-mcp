@@ -945,7 +945,9 @@ func OpenInBrowser(targetURL string) {
 	case hasCmd("open"):
 		startAndReap(exec.Command("open", targetURL))
 	case hasCmd("cmd"):
-		startAndReap(exec.Command("cmd", "/c", "start", targetURL))
+		cmd := exec.Command("cmd", "/c", "start", "", targetURL)
+		hideSubprocessWindow(cmd)
+		startAndReap(cmd)
 	}
 }
 
