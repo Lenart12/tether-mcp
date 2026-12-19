@@ -299,6 +299,7 @@ jobs:
 
             wix build deploy/tether-host.wxs `
               -arch $t.WixArch `
+              -pdbtype none `
               -ext WixToolset.UI.wixext `
               -d "Version=${MsiVersion}.0" `
               -d "ExePath=dist/tether-host.exe" `
