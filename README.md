@@ -128,16 +128,20 @@ curl -fsS https://tether.example.com/healthz
 
 Download the latest release for your OS from [GitHub Releases](https://github.com/Lenart12/tether-mcp/releases):
 
-- **Linux (Desktop):**
-  - `tether-host-linux-amd64.deb` (Ubuntu / Debian)
-  - `tether-host-linux-amd64.rpm` (Fedora / RHEL / openSUSE)
-  - `Tether-x86_64.AppImage` (universal single-file executable)
-  - `tether-host-linux-amd64.tar.gz` (portable binary; requires GTK 3, WebKitGTK 4.1, and Ayatana AppIndicator)
-- **Linux (Headless):** `tether-host-headless-linux-amd64.tar.gz` / `arm64`
-- **Windows:**
-  - `tether-host-windows-amd64.msi` (installer, uses built-in WebView2)
-  - `tether-host-windows-amd64.zip` (portable `tether-host.exe`)
-- **macOS:** `Tether-darwin-arm64.zip` (`Tether.app`)
+- **Linux (Desktop, `amd64` & `arm64`):**
+  - `tether-host-linux-{amd64,arm64}.deb` (Ubuntu / Debian)
+  - `tether-host-linux-{amd64,arm64}.rpm` (Fedora / RHEL / openSUSE)
+  - `Tether-{x86_64,aarch64}.AppImage` (universal single-file executable)
+  - `tether-host-linux-{amd64,arm64}.tar.gz` (portable binary; requires GTK 3, WebKitGTK 4.1, and Ayatana AppIndicator)
+- **Linux (Headless, `amd64` & `arm64`, zero GUI deps):**
+  - `tether-host-headless-linux-{amd64,arm64}.deb` / `.rpm` / `.tar.gz`
+- **Windows (`amd64` & `arm64`):**
+  - `tether-host-windows-{amd64,arm64}.msi` (installer, uses built-in WebView2)
+  - `tether-host-windows-{amd64,arm64}.zip` (portable desktop `tether-host.exe`)
+  - `tether-host-headless-windows-{amd64,arm64}.zip` (headless CLI `tether-host.exe`)
+- **macOS (`arm64`):**
+  - `Tether-darwin-arm64.zip` (`Tether.app`)
+  - `tether-host-headless-darwin-arm64.tar.gz` (headless CLI)
 
 > **macOS note:** Release builds of `Tether.app` are currently unsigned. On first launch, right-click `Tether.app` → **Open** (or remove the quarantine attribute with `xattr -dr com.apple.quarantine Tether.app`).
 
@@ -145,7 +149,7 @@ Download the latest release for your OS from [GitHub Releases](https://github.co
 
 1. In the Tether web UI, go to **Machines → Pair a computer** to generate a single-use pairing code (`XXXX-XXXX`, valid for 10 minutes).
 2. Launch `tether-host`, enter your broker URL and pairing code, and approve the host in the web UI.
-3. For headless servers or CLI usage:
+3. For headless servers or CLI usage, run `tether-host` interactively (the setup wizard starts automatically on first run, or run `tether-host --setup` anytime). For non-interactive scripts/services, pass flags directly:
    ```bash
    tether-host --no-ui --broker https://tether.example.com --pair-code XXXX-XXXX --workspaces ~/src
    ```
@@ -186,7 +190,7 @@ Folder rules apply to file reading and editing, not to commands the AI runs. To 
 
 ### `tether-host` CLI Flags
 
-Run `tether-host --help` for all flags. Key flags include `--broker`, `--pair-code`, `--name`, `--workspaces`, `--default-workspace`, `--security-mode` (`jailed|full`), `--allow-shell`, `--sleep-mode` (`off|while_active|always`), `--no-ui`, `--standalone`, `--listen`, `--public-url`, `--data-dir`, `--allowed-email`, `--install-desktop`, and `--version`.
+Run `tether-host --help` for all flags. Key flags include `--setup`, `--broker`, `--pair-code`, `--name`, `--workspaces`, `--default-workspace`, `--security-mode` (`jailed|full`), `--allow-shell`, `--sleep-mode` (`off|while_active|always`), `--no-ui`, `--standalone`, `--listen`, `--public-url`, `--data-dir`, `--allowed-email`, `--install-desktop`, and `--version`.
 
 ---
 

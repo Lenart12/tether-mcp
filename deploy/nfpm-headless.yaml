@@ -1,0 +1,21 @@
+name: tether-host-headless
+arch: "${ARCH}"
+platform: linux
+version: "${VERSION}"
+section: utils
+priority: optional
+maintainer: "Lenart12 <https://github.com/Lenart12/tether-mcp>"
+description: |
+  Tether headless host agent
+  Lightweight static CLI agent for servers and headless Linux machines.
+homepage: "https://github.com/Lenart12/tether-mcp"
+license: AGPL-3.0-only
+
+conflicts:
+  - tether-host
+
+contents:
+  - src: ./dist/tether-host
+    dst: /usr/bin/tether-host
+    file_info:
+      mode: 0755

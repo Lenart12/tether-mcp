@@ -1,19 +1,17 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
-  <Product Id="*"
-           Name="Tether"
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Tether"
            Language="1033"
            Version="$(var.Version)"
            Manufacturer="Lenart12"
-           UpgradeCode="B0A70DE0-CCB7-4159-85B4-1991678A5D61">
+           UpgradeCode="B0A70DE0-CCB7-4159-85B4-1991678A5D61"
+           Scope="perMachine"
+           InstallerVersion="500">
 
-    <Package InstallerVersion="301"
-             Compressed="yes"
-             InstallScope="perMachine"
-             Description="Tether Desktop Host"
-             Manufacturer="Lenart12" />
+    <SummaryInformation Description="Tether Desktop Host"
+                        Manufacturer="Lenart12" />
 
-    <Media Id="1" Cabinet="tether.cab" EmbedCab="yes" />
+    <MediaTemplate EmbedCab="yes" />
 
     <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed."
                   AllowSameVersionUpgrades="yes" />
@@ -21,38 +19,129 @@
     <Icon Id="TetherIcon.ico" SourceFile="$(var.IconPath)" />
     <Property Id="ARPPRODUCTICON" Value="TetherIcon.ico" />
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/Lenart12/tether-mcp" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+    <Property Id="WIXUI_INSTALLDIR" Value="INSTALLDIR" />
 
-    <Directory Id="TARGETDIR" Name="SourceDir">
-      <Directory Id="ProgramFiles64Folder" Name="PFiles">
-        <Directory Id="INSTALLDIR" Name="Tether" />
-      </Directory>
-      <Directory Id="ProgramMenuFolder" Name="Programs">
-        <Directory Id="ApplicationProgramsFolder" Name="Tether" />
-      </Directory>
-    </Directory>
+    <StandardDirectory Id="ProgramFiles6432Folder">
+      <Directory Id="INSTALLDIR" Name="Tether" />
+    </StandardDirectory>
 
-    <DirectoryRef Id="INSTALLDIR">
-      <Component Id="MainExecutable" Guid="FEFE313B-BB81-4298-86AE-A4F356EF1F3E" Win64="yes">
-        <File Id="TetherHostExe" Name="tether-host.exe" Source="$(var.ExePath)" KeyPath="yes" />
-      </Component>
-    </DirectoryRef>
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ApplicationProgramsFolder" Name="Tether" />
+    </StandardDirectory>
 
-    <DirectoryRef Id="ApplicationProgramsFolder">
-      <Component Id="StartMenuShortcut" Guid="0E2D1B6A-BFDD-4B5D-B6F1-174664FD2CEF" Win64="yes">
-        <Shortcut Id="ApplicationStartMenuShortcut"
-                  Name="Tether"
-                  Description="Tether Desktop Host"
-                  Target="[INSTALLDIR]tether-host.exe"
-                  WorkingDirectory="INSTALLDIR"
-                  Icon="TetherIcon.ico" />
-        <RemoveFolder Id="RemoveApplicationProgramsFolder" On="uninstall" />
-        <RegistryValue Root="HKCU" Key="Software\Tether" Name="installed" Type="integer" Value="1" KeyPath="yes" />
-      </Component>
-    </DirectoryRef>
+    <Component Id="MainExecutable" Directory="INSTALLDIR" Guid="FEFE313B-BB81-4298-86AE-A4F356EF1F3E">
+      <File Id="TetherHostExe" Name="tether-host.exe" Source="$(var.ExePath)" KeyPath="yes" />
+    </Component>
+
+    <Component Id="StartMenuShortcut" Directory="ApplicationProgramsFolder" Guid="0E2D1B6A-BFDD-4B5D-B6F1-174664FD2CEF">
+      <Shortcut Id="ApplicationStartMenuShortcut"
+                Name="Tether"
+                Description="Tether Desktop Host"
+                Target="[INSTALLDIR]tether-host.exe"
+                WorkingDirectory="INSTALLDIR"
+                Icon="TetherIcon.ico">
+        <ShortcutProperty Key="System.AppUserModel.ID" Value="Tether" />
+      </Shortcut>
+      <RemoveFolder Id="RemoveApplicationProgramsFolder" On="uninstall" />
+      <RegistryValue Root="HKCU" Key="Software\Tether" Name="installed" Type="integer" Value="1" KeyPath="yes" />
+    </Component>
+
+    <CustomAction Id="LaunchApplication"
+                  FileRef="TetherHostExe"
+                  ExeCommand=""
+                  Execute="immediate"
+                  Impersonate="yes"
+                  Return="asyncNoWait" />
+
+    <UI Id="TetherUI">
+      <TextStyle Id="WixUI_Font_Normal" FaceName="Tahoma" Size="8" />
+      <TextStyle Id="WixUI_Font_Bigger" FaceName="Tahoma" Size="12" />
+      <TextStyle Id="WixUI_Font_Title" FaceName="Tahoma" Size="9" Bold="yes" />
+
+      <Property Id="DefaultUIFont" Value="WixUI_Font_Normal" />
+      <Property Id="WixUI_Mode" Value="InstallDir" />
+
+      <DialogRef Id="BrowseDlg" />
+      <DialogRef Id="DiskCostDlg" />
+      <DialogRef Id="ErrorDlg" />
+      <DialogRef Id="FatalError" />
+      <DialogRef Id="FilesInUse" />
+      <DialogRef Id="InstallDirDlg" />
+      <DialogRef Id="InvalidDirDlg" />
+      <DialogRef Id="MaintenanceTypeDlg" />
+      <DialogRef Id="MaintenanceWelcomeDlg" />
+      <DialogRef Id="MsiRMFilesInUse" />
+      <DialogRef Id="PrepareDlg" />
+      <DialogRef Id="ProgressDlg" />
+      <DialogRef Id="ResumeDlg" />
+      <DialogRef Id="UserExit" />
+      <DialogRef Id="VerifyReadyDlg" />
+      <DialogRef Id="WelcomeDlg" />
+
+      <Dialog Id="TetherExitDialog" Width="370" Height="270" Title="!(loc.ExitDialog_Title)">
+        <Control Id="Bitmap" Type="Bitmap" X="0" Y="0" Width="370" Height="234" TabSkip="no" Text="!(loc.ExitDialogBitmap)" />
+        <Control Id="TitleInstalled" Type="Text" X="135" Y="20" Width="220" Height="60" Transparent="yes" NoPrefix="yes"
+                 Text="{\WixUI_Font_Bigger}Tether has been installed"
+                 HideCondition="REMOVE=&quot;ALL&quot;" />
+        <Control Id="TitleRemoved" Type="Text" X="135" Y="20" Width="220" Height="60" Transparent="yes" NoPrefix="yes"
+                 Text="{\WixUI_Font_Bigger}Tether has been removed"
+                 HideCondition="NOT (REMOVE=&quot;ALL&quot;)" />
+        <Control Id="DescInstalled" Type="Text" X="135" Y="70" Width="220" Height="48" Transparent="yes" NoPrefix="yes"
+                 Text="Tether is installed and ready to use. Click Open Tether to launch it now, or Close to exit."
+                 HideCondition="REMOVE=&quot;ALL&quot;" />
+        <Control Id="DescRemoved" Type="Text" X="135" Y="70" Width="220" Height="48" Transparent="yes" NoPrefix="yes"
+                 Text="Tether has been removed from your computer. Click Close to exit."
+                 HideCondition="NOT (REMOVE=&quot;ALL&quot;)" />
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="OpenButton" Type="PushButton" X="196" Y="243" Width="76" Height="17" Default="yes" Text="&amp;Open Tether"
+                 HideCondition="REMOVE=&quot;ALL&quot;">
+          <Publish Event="DoAction" Value="LaunchApplication" Order="1" />
+          <Publish Event="EndDialog" Value="Return" Order="2" />
+        </Control>
+        <Control Id="CloseButton" Type="PushButton" X="280" Y="243" Width="56" Height="17" Cancel="yes" Text="&amp;Close"
+                 DefaultCondition="REMOVE=&quot;ALL&quot;">
+          <Publish Event="EndDialog" Value="Return" Order="1" />
+        </Control>
+      </Dialog>
+
+      <InstallUISequence>
+        <Show Dialog="TetherExitDialog" OnExit="success" />
+      </InstallUISequence>
+      <AdminUISequence>
+        <Show Dialog="TetherExitDialog" OnExit="success" />
+      </AdminUISequence>
+
+      <Publish Dialog="BrowseDlg" Control="OK" Event="DoAction" Value="WixUIValidatePath_$(var.WixArch)" Order="3" Condition="NOT WIXUI_DONTVALIDATEPATH" />
+      <Publish Dialog="BrowseDlg" Control="OK" Event="SpawnDialog" Value="InvalidDirDlg" Order="4" Condition="NOT WIXUI_DONTVALIDATEPATH AND WIXUI_INSTALLDIR_VALID&lt;&gt;&quot;1&quot;" />
+
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="InstallDirDlg" Condition="NOT Installed" />
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="VerifyReadyDlg" Condition="Installed AND PATCH" />
+
+      <Publish Dialog="InstallDirDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" />
+      <Publish Dialog="InstallDirDlg" Control="Next" Event="SetTargetPath" Value="[WIXUI_INSTALLDIR]" Order="1" />
+      <Publish Dialog="InstallDirDlg" Control="Next" Event="DoAction" Value="WixUIValidatePath_$(var.WixArch)" Order="2" Condition="NOT WIXUI_DONTVALIDATEPATH" />
+      <Publish Dialog="InstallDirDlg" Control="Next" Event="SpawnDialog" Value="InvalidDirDlg" Order="3" Condition="NOT WIXUI_DONTVALIDATEPATH AND WIXUI_INSTALLDIR_VALID&lt;&gt;&quot;1&quot;" />
+      <Publish Dialog="InstallDirDlg" Control="Next" Event="NewDialog" Value="VerifyReadyDlg" Order="4" Condition="WIXUI_DONTVALIDATEPATH OR WIXUI_INSTALLDIR_VALID=&quot;1&quot;" />
+      <Publish Dialog="InstallDirDlg" Control="ChangeFolder" Property="_BrowseProperty" Value="[WIXUI_INSTALLDIR]" Order="1" />
+      <Publish Dialog="InstallDirDlg" Control="ChangeFolder" Event="SpawnDialog" Value="BrowseDlg" Order="2" />
+
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="InstallDirDlg" Order="1" Condition="NOT Installed" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="MaintenanceTypeDlg" Order="2" Condition="Installed AND NOT PATCH" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Order="3" Condition="Installed AND PATCH" />
+
+      <Publish Dialog="MaintenanceWelcomeDlg" Control="Next" Event="NewDialog" Value="MaintenanceTypeDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="RepairButton" Event="NewDialog" Value="VerifyReadyDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="RemoveButton" Event="NewDialog" Value="VerifyReadyDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="Back" Event="NewDialog" Value="MaintenanceWelcomeDlg" />
+    </UI>
+
+    <UIRef Id="WixUI_Common" />
+    <UIRef Id="WixUI_ErrorProgressText" />
 
     <Feature Id="Complete" Title="Tether" Level="1">
       <ComponentRef Id="MainExecutable" />
       <ComponentRef Id="StartMenuShortcut" />
     </Feature>
-  </Product>
+  </Package>
 </Wix>

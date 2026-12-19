@@ -1,5 +1,5 @@
 name: tether-host
-arch: amd64
+arch: "${ARCH}"
 platform: linux
 version: "${VERSION}"
 section: utils
@@ -10,6 +10,9 @@ description: |
   Pairs your computer with a self-hosted tether-broker instance.
 homepage: "https://github.com/Lenart12/tether-mcp"
 license: AGPL-3.0-only
+
+conflicts:
+  - tether-host-headless
 
 overrides:
   deb:

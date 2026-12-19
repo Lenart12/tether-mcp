@@ -1,6 +1,7 @@
-.PHONY: build-web build-broker build-host build-host-windows build-host-macos install-desktop run-broker test test-integration docker-sandbox docker-up fmt clean
+.PHONY: build-web build-broker build-host build-host-headless build-host-windows build-host-macos install-desktop run-broker test test-integration docker-sandbox docker-up fmt clean
 
 HOST_TAGS ?= desktop,production,webkit2_41
+WIN_ARCH ?= amd64
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo none)
 BUILD_DATE ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
@@ -19,8 +20,11 @@ build-broker: build-web
 build-host: build-web
 	go build -trimpath -tags "$(HOST_TAGS)" -ldflags "$(LDFLAGS)" -o bin/tether-host ./cmd/host
 
+build-host-headless: build-web
+	CGO_ENABLED=0 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/tether-host-headless ./cmd/host
+
 build-host-windows: build-web
-	GOOS=windows GOARCH=amd64 go build -trimpath -tags "desktop,production" -ldflags "$(WIN_LDFLAGS)" -o bin/tether-host.exe ./cmd/host
+	CGO_ENABLED=0 GOOS=windows GOARCH=$(WIN_ARCH) go build -trimpath -tags "desktop,production" -ldflags "$(WIN_LDFLAGS)" -o bin/tether-host.exe ./cmd/host
 
 build-host-macos: build-web
 	CGO_LDFLAGS="-framework UniformTypeIdentifiers" go build -trimpath -tags "desktop,production" -ldflags "$(LDFLAGS)" -o bin/tether-host ./cmd/host

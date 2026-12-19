@@ -17,7 +17,7 @@ env:
 jobs:
   docker:
     name: Publish Multi-Arch Docker Images
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     strategy:
       matrix:
         include:
@@ -64,9 +64,18 @@ jobs:
           cache-from: type=gha,scope=${{ matrix.name }}
           cache-to: type=gha,mode=max,scope=${{ matrix.name }}
 
-  build-linux-windows:
-    name: Build Linux & Windows Binaries
-    runs-on: ubuntu-latest
+  build-linux-desktop:
+    name: Build Linux Desktop (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+            appimage_arch: x86_64
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            appimage_arch: aarch64
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
@@ -87,12 +96,10 @@ jobs:
             libwebkit2gtk-4.1-dev \
             libayatana-appindicator3-dev \
             pkg-config \
-            wixl \
-            zip \
+            binutils \
             file
           go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.49.2
-          go install github.com/tc-hib/go-winres@v0.3.3
-          curl -fsSL -o /tmp/appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          curl -fsSL -o /tmp/appimagetool "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-${{ matrix.appimage_arch }}.AppImage"
           chmod +x /tmp/appimagetool
 
       - name: Build web UI
@@ -101,10 +108,12 @@ jobs:
           npm ci
           npm run build
 
-      - name: Build release binaries
+      - name: Build Linux desktop packages (${{ matrix.arch }})
         env:
           VERSION: ${{ github.ref_name }}
           COMMIT: ${{ github.sha }}
+          TARGET_ARCH: ${{ matrix.arch }}
+          APPIMAGE_ARCH: ${{ matrix.appimage_arch }}
         run: |
           set -euo pipefail
           BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)
@@ -112,13 +121,26 @@ jobs:
           LDFLAGS="-s -w -X ${VER_PKG}.Version=${VERSION} -X ${VER_PKG}.Commit=${COMMIT:0:12} -X ${VER_PKG}.Date=${BUILD_DATE}"
           mkdir -p dist
 
-          # Linux desktop tether-host (amd64): .tar.gz, .deb, .rpm, .AppImage
-          go build -trimpath -tags "desktop,production,webkit2_41" -ldflags "${LDFLAGS}" -o dist/tether-host ./cmd/host
-          tar -C dist -czf dist/tether-host-linux-amd64.tar.gz tether-host
+          if [ "${TARGET_ARCH}" = "amd64" ]; then
+            export GOAMD64=v1
+            export CGO_CFLAGS="-march=x86-64 -mtune=generic"
+          fi
 
-          # .deb and .rpm via nfpm
-          VERSION="${VERSION#v}" nfpm package --config deploy/nfpm.yaml --packager deb --target dist/tether-host-linux-amd64.deb
-          VERSION="${VERSION#v}" nfpm package --config deploy/nfpm.yaml --packager rpm --target dist/tether-host-linux-amd64.rpm
+          go build -trimpath -tags "desktop,production,webkit2_41" -ldflags "${LDFLAGS}" -o dist/tether-host ./cmd/host
+
+          # Ensure amd64 binaries target baseline x86-64 (so older CPUs like Celeron N4100 can run them).
+          if [ "${TARGET_ARCH}" = "amd64" ]; then
+            if readelf -n dist/tether-host | grep -qE 'x86-64-v[234]'; then
+              readelf -n dist/tether-host
+              echo "ERROR: tether-host requires CPU ISA higher than x86-64-baseline" >&2
+              exit 1
+            fi
+          fi
+
+          tar -C dist -czf "dist/tether-host-linux-${TARGET_ARCH}.tar.gz" tether-host
+
+          ARCH="${TARGET_ARCH}" VERSION="${VERSION#v}" nfpm package --config deploy/nfpm.yaml --packager deb --target "dist/tether-host-linux-${TARGET_ARCH}.deb"
+          ARCH="${TARGET_ARCH}" VERSION="${VERSION#v}" nfpm package --config deploy/nfpm.yaml --packager rpm --target "dist/tether-host-linux-${TARGET_ARCH}.rpm"
 
           # AppImage via appimagetool (bundles binary + tray indicator libs; uses host GTK3/WebKitGTK 4.1)
           mkdir -p AppDir/usr/bin AppDir/usr/lib AppDir/usr/share/applications AppDir/usr/share/icons/hicolor/256x256/apps
@@ -140,33 +162,165 @@ jobs:
           exec "${HERE}/usr/bin/tether-host" "$@"
           EOF
           chmod +x AppDir/AppRun
-          ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 /tmp/appimagetool AppDir dist/Tether-x86_64.AppImage
+          ARCH="${APPIMAGE_ARCH}" APPIMAGE_EXTRACT_AND_RUN=1 /tmp/appimagetool AppDir "dist/Tether-${APPIMAGE_ARCH}.AppImage"
           rm -rf AppDir dist/tether-host
 
-          # Linux headless tether-host & tether-broker (amd64 & arm64)
+      - uses: actions/upload-artifact@v7
+        with:
+          name: binaries-linux-desktop-${{ matrix.arch }}
+          path: dist/*
+
+  build-cross:
+    name: Build Headless & Broker Binaries
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.27"
+          cache: true
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "26"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install packaging dependencies
+        run: go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.49.2
+
+      - name: Build web UI
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+
+      - name: Build Linux headless, Linux broker & macOS headless
+        env:
+          VERSION: ${{ github.ref_name }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          VER_PKG="github.com/Lenart12/tether-mcp/internal/version"
+          LDFLAGS="-s -w -X ${VER_PKG}.Version=${VERSION} -X ${VER_PKG}.Commit=${COMMIT:0:12} -X ${VER_PKG}.Date=${BUILD_DATE}"
+          mkdir -p dist
+
           for arch in amd64 arm64; do
-            CGO_ENABLED=0 GOOS=linux GOARCH="${arch}" go build -trimpath -ldflags "${LDFLAGS}" -o dist/tether-host ./cmd/host
+            CGO_ENABLED=0 GOOS=linux GOARCH="${arch}" GOAMD64=v1 go build -trimpath -ldflags "${LDFLAGS}" -o dist/tether-host ./cmd/host
             tar -C dist -czf "dist/tether-host-headless-linux-${arch}.tar.gz" tether-host
+            ARCH="${arch}" VERSION="${VERSION#v}" nfpm package --config deploy/nfpm-headless.yaml --packager deb --target "dist/tether-host-headless-linux-${arch}.deb"
+            ARCH="${arch}" VERSION="${VERSION#v}" nfpm package --config deploy/nfpm-headless.yaml --packager rpm --target "dist/tether-host-headless-linux-${arch}.rpm"
             rm -f dist/tether-host
 
-            CGO_ENABLED=0 GOOS=linux GOARCH="${arch}" go build -trimpath -ldflags "${LDFLAGS}" -o dist/tether-broker ./cmd/broker
+            CGO_ENABLED=0 GOOS=linux GOARCH="${arch}" GOAMD64=v1 go build -trimpath -ldflags "${LDFLAGS}" -o dist/tether-broker ./cmd/broker
             tar -C dist -czf "dist/tether-broker-linux-${arch}.tar.gz" tether-broker
             rm -f dist/tether-broker
           done
 
-          # Windows desktop tether-host.exe (amd64): .msi installer and portable .zip
-          # Omit -s -w on Windows to avoid Defender/AV false positives on stripped Go binaries.
-          MSI_VERSION=$(echo "${VERSION#v}" | grep -oE '^[0-9]+\.[0-9]+\.[0-9]+' || echo "0.0.0")
-          WIN_LDFLAGS="-H windowsgui -X ${VER_PKG}.Version=${VERSION} -X ${VER_PKG}.Commit=${COMMIT:0:12} -X ${VER_PKG}.Date=${BUILD_DATE}"
-          (cd cmd/host && go-winres make --arch amd64 --product-version "${MSI_VERSION}.0" --file-version "${MSI_VERSION}.0")
-          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -tags "desktop,production" -ldflags "${WIN_LDFLAGS}" -o dist/tether-host.exe ./cmd/host
-          wixl --arch x64 -D Version="${MSI_VERSION}" -D ExePath=dist/tether-host.exe -D IconPath=cmd/host/assets/icon.ico -o dist/tether-host-windows-amd64.msi deploy/tether-host.wxs
-          (cd dist && zip -q tether-host-windows-amd64.zip tether-host.exe)
-          rm -f dist/tether-host.exe
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags "${LDFLAGS}" -o dist/tether-host ./cmd/host
+          tar -C dist -czf dist/tether-host-headless-darwin-arm64.tar.gz tether-host
+          rm -f dist/tether-host
 
       - uses: actions/upload-artifact@v7
         with:
-          name: binaries-linux-windows
+          name: binaries-cross
+          path: dist/*
+
+  build-windows:
+    name: Build Windows Desktop & Headless
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.27"
+          cache: true
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "26"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: "8.x"
+          check-latest: false
+
+      - name: Install Windows packaging tools
+        shell: pwsh
+        run: |
+          go install github.com/tc-hib/go-winres@v0.3.3
+          dotnet tool install --global wix --version 5.0.2
+          wix extension add --global WixToolset.UI.wixext/5.0.2
+
+      - name: Build web UI
+        working-directory: web
+        shell: pwsh
+        run: |
+          npm ci
+          npm run build
+
+      - name: Build Windows binaries & MSI installers (amd64 & arm64)
+        shell: pwsh
+        env:
+          VERSION: ${{ github.ref_name }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $BuildDate = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+          $VerPkg = "github.com/Lenart12/tether-mcp/internal/version"
+          $ShortCommit = $env:COMMIT.Substring(0, [Math]::Min(12, $env:COMMIT.Length))
+          $CleanVer = $env:VERSION -replace '^v', ''
+          $MsiVersion = if ($CleanVer -match '^(\d+\.\d+\.\d+)') { $Matches[1] } else { "0.0.0" }
+          # Omit -s -w on Windows to avoid Defender/AV false positives on stripped Go binaries.
+          $WinDesktopLdflags = "-H windowsgui -X ${VerPkg}.Version=$($env:VERSION) -X ${VerPkg}.Commit=${ShortCommit} -X ${VerPkg}.Date=${BuildDate}"
+          $WinHeadlessLdflags = "-X ${VerPkg}.Version=$($env:VERSION) -X ${VerPkg}.Commit=${ShortCommit} -X ${VerPkg}.Date=${BuildDate}"
+
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+
+          Push-Location cmd/host
+          go-winres make --arch amd64,arm64 --product-version "${MsiVersion}.0" --file-version "${MsiVersion}.0"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Pop-Location
+
+          $Targets = @(
+            @{ GoArch = "amd64"; WixArch = "x64";   UiArch = "X64" },
+            @{ GoArch = "arm64"; WixArch = "arm64"; UiArch = "A64" }
+          )
+
+          foreach ($t in $Targets) {
+            $env:CGO_ENABLED = "0"
+            $env:GOOS = "windows"
+            $env:GOARCH = $t.GoArch
+            $env:GOAMD64 = "v1"
+
+            # Desktop build (.msi + portable .zip)
+            go build -trimpath -tags "desktop,production" -ldflags $WinDesktopLdflags -o dist/tether-host.exe ./cmd/host
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            wix build deploy/tether-host.wxs `
+              -arch $t.WixArch `
+              -ext WixToolset.UI.wixext `
+              -d "Version=${MsiVersion}.0" `
+              -d "ExePath=dist/tether-host.exe" `
+              -d "IconPath=cmd/host/assets/icon.ico" `
+              -d "WixArch=$($t.UiArch)" `
+              -o "dist/tether-host-windows-$($t.GoArch).msi"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            Compress-Archive -Force -Path dist/tether-host.exe -DestinationPath "dist/tether-host-windows-$($t.GoArch).zip"
+            Remove-Item -Force dist/tether-host.exe
+
+            # Headless console build (portable .zip)
+            go build -trimpath -ldflags $WinHeadlessLdflags -o dist/tether-host.exe ./cmd/host
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            Compress-Archive -Force -Path dist/tether-host.exe -DestinationPath "dist/tether-host-headless-windows-$($t.GoArch).zip"
+            Remove-Item -Force dist/tether-host.exe
+          }
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: binaries-windows
           path: dist/*
 
   build-macos:
@@ -251,9 +405,9 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release
-    needs: [docker, build-linux-windows, build-macos]
+    needs: [docker, build-linux-desktop, build-cross, build-windows, build-macos]
     if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v8
         with:
