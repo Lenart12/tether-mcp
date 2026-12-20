@@ -126,7 +126,15 @@ curl -fsS https://tether.example.com/healthz
 
 ## Installing & Pairing `tether-host`
 
-Download the latest release for your OS from [GitHub Releases](https://github.com/Lenart12/tether-mcp/releases):
+Linux & macOS:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Lenart12/tether-mcp/main/install.sh | sh
+```
+
+Skip the prompts with `TETHER_HEADLESS=0|1`, `TETHER_VERSION=vX.Y.Z`, `TETHER_METHOD=deb|rpm|tar`, or `TETHER_YES=1` (accept all defaults).
+
+Or download the latest release for your OS from [GitHub Releases](https://github.com/Lenart12/tether-mcp/releases):
 
 - **Linux (Desktop, `amd64` & `arm64`):**
   - `tether-host-linux-{amd64,arm64}.deb` (Ubuntu / Debian)
