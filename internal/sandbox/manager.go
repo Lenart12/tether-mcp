@@ -65,10 +65,12 @@ type SpawnResult struct {
 type Runtime interface {
 	Spawn(ctx context.Context, opts SpawnOptions) (*SpawnResult, error)
 	Remove(ctx context.Context, containerID string) error
-	Snapshot(ctx context.Context, containerID, workspace string) (*protocol.WorkspaceSnapshot, error)
+	Snapshot(ctx context.Context, containerID, workspace, workspaceName string) (*protocol.WorkspaceSnapshot, error)
 	ViewFile(ctx context.Context, containerID, workspace string, p protocol.ViewFileParams) (string, *protocol.Image, error)
-	CreateFile(ctx context.Context, containerID, workspace string, p protocol.CreateFileParams) (string, error)
-	EditFile(ctx context.Context, containerID, workspace string, p protocol.EditFileParams) (string, error)
+	SearchFiles(ctx context.Context, containerID, workspace string, p protocol.SearchFilesParams) (string, error)
+	CreateFile(ctx context.Context, containerID, workspace string, p protocol.CreateFileParams) (protocol.ToolResponse, error)
+	EditFile(ctx context.Context, containerID, workspace string, p protocol.EditFileParams) (protocol.ToolResponse, error)
+	RevertFile(ctx context.Context, containerID, workspace string, p protocol.RevertFileParams) error
 	RunCommand(ctx context.Context, userID, containerID, workspace string, p protocol.RunCommandParams) (string, error)
 	ReadSkill(ctx context.Context, containerID, workspace, name string) (string, error)
 	ManageTask(ctx context.Context, userID, containerID, workspace string, p protocol.ManageTaskParams) (string, error)
@@ -76,6 +78,8 @@ type Runtime interface {
 	StopSessionTasks(ctx context.Context, sessionID string)
 	SetTaskEventHandler(h TaskEventHandler)
 }
+
+var _ Runtime = (*Manager)(nil)
 
 type pullFlight struct {
 	done chan struct{}
@@ -431,17 +435,57 @@ func (m *Manager) spillIfLarge(ctx context.Context, containerID, text, prefix st
 	return fileops.FormatSpilledOutput(text, spillPath), nil
 }
 
-func (m *Manager) pathExists(ctx context.Context, containerID, target string) (bool, error) {
-	_, err := m.cli.ContainerStatPath(ctx, containerID, target)
+func (m *Manager) statPath(ctx context.Context, containerID, target string) (container.PathStat, bool, error) {
+	stat, err := m.cli.ContainerStatPath(ctx, containerID, target)
 	if err != nil {
-		if strings.Contains(strings.ToLower(err.Error()), "no such file") ||
+		if errdefs.IsNotFound(err) ||
+			strings.Contains(strings.ToLower(err.Error()), "no such file") ||
 			strings.Contains(strings.ToLower(err.Error()), "not found") ||
 			strings.Contains(strings.ToLower(err.Error()), "could not find") {
-			return false, nil
+			return container.PathStat{}, false, nil
 		}
+		return container.PathStat{}, false, err
+	}
+	return stat, true, nil
+}
+
+func (m *Manager) pathExists(ctx context.Context, containerID, target string) (bool, error) {
+	_, exists, err := m.statPath(ctx, containerID, target)
+	return exists, err
+}
+
+func (m *Manager) isRegularNonSymlink(ctx context.Context, containerID, target string) (bool, error) {
+	_, _, code, err := m.execRaw(ctx, containerID, "/", []string{"sh", "-c", `test -f "$1" && test ! -L "$1"`, "--", target})
+	if err != nil {
 		return false, err
 	}
-	return true, nil
+	return code == 0, nil
+}
+
+func (m *Manager) pathNotExistsOrSymlink(ctx context.Context, containerID, target string) (bool, error) {
+	_, _, code, err := m.execRaw(ctx, containerID, "/", []string{"sh", "-c", `test ! -e "$1" && test ! -L "$1"`, "--", target})
+	if err != nil {
+		return false, err
+	}
+	return code == 0, nil
+}
+
+func (m *Manager) removeFile(ctx context.Context, containerID, target string) error {
+	_, stderr, code, err := m.execRaw(ctx, containerID, "/", []string{"rm", "-f", "--", target})
+	if err != nil || code != 0 {
+		return fmt.Errorf("remove %s: exit=%d stderr=%s err=%v", target, code, strings.TrimSpace(stderr), err)
+	}
+	return nil
+}
+
+func (m *Manager) moveFile(ctx context.Context, containerID, src, dst string) error {
+	_, stderr, code, err := m.execRaw(ctx, containerID, "/", []string{
+		"sh", "-c", `mkdir -p -- "$1" && mv -T -- "$2" "$3"`, "--", path.Dir(dst), src, dst,
+	})
+	if err != nil || code != 0 {
+		return fmt.Errorf("move %s to %s: exit=%d stderr=%s err=%v", src, dst, code, strings.TrimSpace(stderr), err)
+	}
+	return nil
 }
 
 const (
@@ -449,11 +493,17 @@ const (
 	maxSymlinkHops   = 16
 )
 
+var errIsDirectory = errors.New("not a file (is a directory)")
+
 func (m *Manager) readFile(ctx context.Context, containerID, target string) ([]byte, error) {
-	return m.readFileBounded(ctx, containerID, target, 0, make(map[string]struct{}))
+	return m.readFileWithLimit(ctx, containerID, target, maxReadFileBytes, false, 0, make(map[string]struct{}))
 }
 
-func (m *Manager) readFileBounded(ctx context.Context, containerID, target string, depth int, visited map[string]struct{}) ([]byte, error) {
+func (m *Manager) readFileBounded(ctx context.Context, containerID, target string, maxBytes int64) ([]byte, error) {
+	return m.readFileWithLimit(ctx, containerID, target, maxBytes, true, 0, make(map[string]struct{}))
+}
+
+func (m *Manager) readFileWithLimit(ctx context.Context, containerID, target string, maxBytes int64, allowTruncate bool, depth int, visited map[string]struct{}) ([]byte, error) {
 	if depth > maxSymlinkHops {
 		return nil, fmt.Errorf("read %s: too many symlink hops", target)
 	}
@@ -470,7 +520,7 @@ func (m *Manager) readFileBounded(ctx context.Context, containerID, target strin
 
 	if stat.Mode.IsDir() {
 		_ = rc.Close()
-		return nil, fmt.Errorf("not a file (is a directory): %s", target)
+		return nil, fmt.Errorf("%w: %s", errIsDirectory, target)
 	}
 	tr := tar.NewReader(rc)
 	hdr, err := tr.Next()
@@ -480,7 +530,7 @@ func (m *Manager) readFileBounded(ctx context.Context, containerID, target strin
 	}
 	if hdr.Typeflag == tar.TypeDir {
 		_ = rc.Close()
-		return nil, fmt.Errorf("not a file (is a directory): %s", target)
+		return nil, fmt.Errorf("%w: %s", errIsDirectory, target)
 	}
 	if hdr.Typeflag == tar.TypeSymlink {
 		resolved := hdr.Linkname
@@ -488,15 +538,19 @@ func (m *Manager) readFileBounded(ctx context.Context, containerID, target strin
 		if !strings.HasPrefix(resolved, "/") {
 			resolved = path.Clean(path.Join(path.Dir(cleaned), resolved))
 		}
-		return m.readFileBounded(ctx, containerID, resolved, depth+1, visited)
+		return m.readFileWithLimit(ctx, containerID, resolved, maxBytes, allowTruncate, depth+1, visited)
 	}
-	data, readErr := io.ReadAll(io.LimitReader(tr, maxReadFileBytes+1))
+	limit := maxBytes + 1
+	if allowTruncate {
+		limit = maxBytes
+	}
+	data, readErr := io.ReadAll(io.LimitReader(tr, limit))
 	_ = rc.Close()
 	if readErr != nil {
 		return nil, readErr
 	}
-	if len(data) > maxReadFileBytes {
-		return nil, fmt.Errorf("read %s: file exceeds maximum readable size (%d bytes)", target, maxReadFileBytes)
+	if !allowTruncate && int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("read %s: file exceeds maximum readable size (%d bytes)", target, maxBytes)
 	}
 	return data, nil
 }

@@ -67,6 +67,7 @@ func (b *Broker) RegisterAPIRoutes(mux *http.ServeMux, authSrv *auth.Server) {
 	mux.Handle("GET /api/sessions", wrap(b.handleAPISessions))
 	mux.Handle("GET /api/sessions/{id}/timeline", wrap(b.handleAPISessionTimeline))
 	mux.Handle("GET /api/sessions/{id}/file", wrap(b.handleAPISessionFile))
+	mux.Handle("POST /api/sessions/{id}/files/revert", wrap(b.handleAPIRevertSessionFile))
 	mux.Handle("POST /api/sessions/{id}/notes", wrap(b.handleAPIAddNote))
 	mux.Handle("POST /api/sessions/{id}/close", wrap(b.handleAPICloseSession))
 	mux.Handle("POST /api/sessions/{id}/title", wrap(b.handleAPIRenameSession))
@@ -362,6 +363,41 @@ func (b *Broker) handleAPISessionFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeAPIJSON(w, http.StatusOK, map[string]any{"path": filePath, "content": content})
+}
+
+func (b *Broker) handleAPIRevertSessionFile(w http.ResponseWriter, r *http.Request) {
+	if auth.ViaMCPToken(r.Context()) {
+		writeAPIError(w, http.StatusForbidden, "file reverts must be triggered from the Tether UI")
+		return
+	}
+	u, _ := auth.UserFromContext(r.Context())
+	id := r.PathValue("id")
+	var body struct {
+		Path  string `json:"path"`
+		Force bool   `json:"force"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&body); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	res, err := b.RevertSessionFile(r.Context(), u.ID, id, body.Path, body.Force)
+	if err != nil {
+		switch {
+		case errors.Is(err, ErrFileConflict):
+			writeAPIJSON(w, http.StatusConflict, map[string]any{"error": err.Error(), "conflict": true})
+		case errors.Is(err, store.ErrNotFound):
+			writeAPIError(w, http.StatusNotFound, "baseline or session not found")
+		default:
+			writeAPIError(w, http.StatusBadRequest, err.Error())
+		}
+		return
+	}
+	writeAPIJSON(w, http.StatusOK, map[string]any{
+		"ok":          true,
+		"path":        res.Path,
+		"action":      res.Action,
+		"reverted_at": res.RevertedAt,
+	})
 }
 
 func (b *Broker) handleAPITaskInput(w http.ResponseWriter, r *http.Request) {

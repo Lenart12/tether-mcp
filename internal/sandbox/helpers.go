@@ -6,6 +6,7 @@ import (
 	"path"
 	"strings"
 
+	"github.com/Lenart12/tether-mcp/internal/agentcfg"
 	"github.com/Lenart12/tether-mcp/internal/fileops"
 )
 
@@ -57,34 +58,21 @@ func ResolvePOSIXPath(workspace, target string) string {
 	return path.Clean(path.Join(ws, target))
 }
 
-// ParseFrontmatter extracts simple YAML key: value frontmatter from SKILL.md files.
+// ParseFrontmatter extracts YAML frontmatter metadata from markdown files such as SKILL.md.
 func ParseFrontmatter(content string) map[string]string {
+	fm := agentcfg.ParseFrontmatter(content)
 	meta := make(map[string]string)
-	normalized := strings.ReplaceAll(content, "\r\n", "\n")
-	if !strings.HasPrefix(normalized, "---\n") {
-		return meta
+	if fm.Name != "" {
+		meta["name"] = fm.Name
 	}
-	rest := normalized[len("---\n"):]
-	idx := strings.Index(rest, "\n---\n")
-	if idx < 0 {
-		if strings.HasSuffix(rest, "\n---") {
-			idx = len(rest) - len("\n---")
-		} else {
-			return meta
-		}
+	if fm.Description != "" {
+		meta["description"] = fm.Description
 	}
-	block := rest[:idx]
-	for _, line := range strings.Split(block, "\n") {
-		colon := strings.IndexByte(line, ':')
-		if colon <= 0 {
-			continue
-		}
-		k := strings.TrimSpace(line[:colon])
-		v := strings.TrimSpace(line[colon+1:])
-		v = strings.Trim(v, `"'`)
-		if k != "" {
-			meta[k] = v
-		}
+	if fm.Trigger != "" {
+		meta["trigger"] = fm.Trigger
+	}
+	if len(fm.Globs) > 0 {
+		meta["globs"] = strings.Join(fm.Globs, ", ")
 	}
 	return meta
 }

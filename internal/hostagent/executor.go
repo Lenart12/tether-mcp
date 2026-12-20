@@ -3,31 +3,41 @@ package hostagent
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/pmezard/go-difflib/difflib"
 
+	"github.com/Lenart12/tether-mcp/internal/agentcfg"
 	"github.com/Lenart12/tether-mcp/internal/fileops"
 	"github.com/Lenart12/tether-mcp/internal/media"
 	"github.com/Lenart12/tether-mcp/internal/protocol"
 )
 
 const (
-	ringBufCap         = 256 * 1024
-	defaultTailCap     = 8192
-	extractTimeout     = 15 * time.Second
-	tailSeekChunkBytes = 2 * 1024 * 1024
+	ringBufCap               = 256 * 1024
+	defaultTailCap           = 8192
+	extractTimeout           = 15 * time.Second
+	tailSeekChunkBytes       = 2 * 1024 * 1024
+	maxBaselineBytes         = 512 * 1024
+	baselineBinarySniffBytes = 8 * 1024
+	maxUIOutputBytes         = 64 * 1024
+	maxBatchEditFiles        = 20
 )
 
 type localTask struct {
@@ -345,7 +355,8 @@ func (e *Executor) HandleToolRequestResponse(ctx context.Context, req protocol.T
 	}
 	ws = filepath.Clean(ws)
 
-	if req.Tool == "view_file" {
+	switch req.Tool {
+	case "view_file":
 		var p protocol.ViewFileParams
 		if err := json.Unmarshal(req.Params, &p); err != nil {
 			return protocol.ToolResponse{}, err
@@ -355,6 +366,41 @@ func (e *Executor) HandleToolRequestResponse(ctx context.Context, req protocol.T
 			return protocol.ToolResponse{}, err
 		}
 		return protocol.ToolResponse{Output: out, Image: img}, nil
+
+	case "search_files":
+		var p protocol.SearchFilesParams
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			return protocol.ToolResponse{}, err
+		}
+		out, err := e.searchFiles(ctx, ws, p)
+		if err != nil {
+			return protocol.ToolResponse{}, err
+		}
+		return protocol.ToolResponse{Output: out}, nil
+
+	case "create_file":
+		var p protocol.CreateFileParams
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			return protocol.ToolResponse{}, err
+		}
+		return e.createFileResponse(ws, p)
+
+	case "edit_file":
+		var p protocol.EditFileParams
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			return protocol.ToolResponse{}, err
+		}
+		return e.editFileResponse(ws, p)
+
+	case "revert_file":
+		var p protocol.RevertFileParams
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			return protocol.ToolResponse{}, err
+		}
+		if err := e.revertFile(ws, p); err != nil {
+			return protocol.ToolResponse{}, err
+		}
+		return protocol.ToolResponse{Output: `{"ok":true}`}, nil
 	}
 
 	out, err := e.handleTextToolRequest(ctx, home, ws, req)
@@ -392,20 +438,6 @@ func (e *Executor) handleTextToolRequest(ctx context.Context, home, ws string, r
 			return "", err
 		}
 		return string(raw), nil
-
-	case "create_file":
-		var p protocol.CreateFileParams
-		if err := json.Unmarshal(req.Params, &p); err != nil {
-			return "", err
-		}
-		return e.createFile(ws, p)
-
-	case "edit_file":
-		var p protocol.EditFileParams
-		if err := json.Unmarshal(req.Params, &p); err != nil {
-			return "", err
-		}
-		return e.editFile(ws, p)
 
 	case "run_command":
 		var p protocol.RunCommandParams
@@ -633,6 +665,15 @@ func (e *Executor) deniedConfigDirs() []string {
 	return dirs
 }
 
+func (e *Executor) deniedSearchDirs() []string {
+	cfgDirs := e.deniedConfigDirs()
+	defaultDirs := fileops.DefaultDeniedSearchDirs(e.effectiveHomeDir())
+	out := make([]string, 0, len(cfgDirs)+len(defaultDirs))
+	out = append(out, cfgDirs...)
+	out = append(out, defaultDirs...)
+	return out
+}
+
 func (e *Executor) checkDeniedPath(full string) error {
 	clean := filepath.Clean(full)
 	resolved := evalSymlinksBestEffort(clean)
@@ -642,6 +683,25 @@ func (e *Executor) checkDeniedPath(full string) error {
 		}
 	}
 	return nil
+}
+
+var errFileExceedsMaxReadSize = errors.New("file exceeds maximum readable size")
+
+func readOpenFileBounded(f *os.File, info os.FileInfo, displayPath string, maxBytes int64) ([]byte, error) {
+	if info.IsDir() {
+		return nil, fmt.Errorf("not a file (is a directory): %s", displayPath)
+	}
+	if info.Size() > maxBytes {
+		return nil, fmt.Errorf("read %s: %w (%d bytes)", displayPath, errFileExceedsMaxReadSize, maxBytes)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("read %s: %w (%d bytes)", displayPath, errFileExceedsMaxReadSize, maxBytes)
+	}
+	return data, nil
 }
 
 func readFileBounded(full string, maxBytes int64) ([]byte, error) {
@@ -654,23 +714,14 @@ func readFileBounded(full string, maxBytes int64) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if info.IsDir() {
-		return nil, fmt.Errorf("not a file (is a directory): %s", full)
-	}
-	if info.Size() > maxBytes {
-		return nil, fmt.Errorf("read %s: file exceeds maximum readable size (%d bytes)", full, maxBytes)
-	}
-	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(data)) > maxBytes {
-		return nil, fmt.Errorf("read %s: file exceeds maximum readable size (%d bytes)", full, maxBytes)
-	}
-	return data, nil
+	return readOpenFileBounded(f, info, full, maxBytes)
 }
 
 func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
+	return writeReaderAtomic(path, bytes.NewReader(data), mode)
+}
+
+func writeReaderAtomic(path string, r io.Reader, mode os.FileMode) error {
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, ".tether-write-*.tmp")
 	if err != nil {
@@ -687,7 +738,7 @@ func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
 		_ = tmp.Close()
 		return err
 	}
-	if _, err := tmp.Write(data); err != nil {
+	if _, err := io.Copy(tmp, r); err != nil {
 		_ = tmp.Close()
 		return err
 	}
@@ -939,8 +990,31 @@ func (e *Executor) viewFileContext(ctx context.Context, ws string, p protocol.Vi
 			return "", nil, oErr
 		}
 		defer root.Close()
-		data, err = readFileBoundedInRoot(root, rel, full, fileops.MaxReadBytes)
+		f, fErr := root.Open(rel)
+		if fErr != nil {
+			return "", nil, fErr
+		}
+		defer f.Close()
+		info, sErr := f.Stat()
+		if sErr != nil {
+			return "", nil, sErr
+		}
+		if info.IsDir() {
+			entries, rErr := f.ReadDir(-1)
+			if rErr != nil {
+				return "", nil, rErr
+			}
+			return e.spillIfLarge(fileops.FormatDirListing(full, entries, e.deniedSearchDirs()), "dir"), nil, nil
+		}
+		data, err = readOpenFileBounded(f, info, full, fileops.MaxReadBytes)
 	} else {
+		if info, sErr := os.Stat(full); sErr == nil && info.IsDir() {
+			out, lErr := fileops.ListDir(full, e.deniedSearchDirs())
+			if lErr != nil {
+				return "", nil, lErr
+			}
+			return e.spillIfLarge(out, "dir"), nil, nil
+		}
 		data, err = readFileBounded(full, fileops.MaxReadBytes)
 	}
 	if err != nil {
@@ -963,100 +1037,818 @@ func (e *Executor) viewFileContext(ctx context.Context, ws string, p protocol.Vi
 	return e.spillIfLarge(fileops.FormatViewLines(full, string(data), p.StartLine, p.EndLine), "view"), nil, nil
 }
 
-func (e *Executor) createFile(ws string, p protocol.CreateFileParams) (string, error) {
+func (e *Executor) searchFiles(ctx context.Context, ws string, p protocol.SearchFilesParams) (string, error) {
 	full, err := e.resolveHostPath(ws, p.Path)
 	if err != nil {
 		return "", err
 	}
-	ruleRoot, rel, err := e.validateWriteTarget(full)
-	if err != nil {
+	if err := e.checkDeniedPath(full); err != nil {
 		return "", err
 	}
-	if ruleRoot != "" {
+	policy := e.Policy()
+	if policy.SecurityMode == SecurityModeJailed {
+		ruleRoot, rel, mErr := matchJailedRule(full, false, policy, e.effectiveHomeDir())
+		if mErr != nil {
+			return "", mErr
+		}
 		root, oErr := os.OpenRoot(ruleRoot)
 		if oErr != nil {
 			return "", oErr
 		}
-		defer root.Close()
-		if _, sErr := root.Stat(rel); sErr == nil && !p.Overwrite {
-			return "", fmt.Errorf("file %s already exists (pass overwrite=true to replace)", full)
-		} else if sErr != nil && !errors.Is(sErr, os.ErrNotExist) {
+		_, sErr := root.Stat(rel)
+		_ = root.Close()
+		if sErr != nil {
 			return "", sErr
 		}
-		if err := writeFileAtomicInRoot(root, rel, []byte(p.Content), 0o644); err != nil {
-			return "", err
+	}
+	res, err := fileops.Search(ctx, fileops.SearchOptions{
+		Root:       full,
+		Pattern:    p.Pattern,
+		Glob:       p.Glob,
+		MaxResults: p.MaxResults,
+		DeniedDirs: e.deniedSearchDirs(),
+	})
+	if err != nil {
+		return "", err
+	}
+	return e.spillIfLarge(res.Format(), "search"), nil
+}
+
+func sha256Hex(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+func isBinaryBytes(data []byte) bool {
+	n := min(len(data), baselineBinarySniffBytes)
+	return bytes.IndexByte(data[:n], 0) >= 0
+}
+
+func buildFileBaseline(filePath string, existed bool, orig []byte, mode os.FileMode, after []byte, deleted bool) protocol.FileChangeBaseline {
+	afterHash := ""
+	if !deleted {
+		afterHash = sha256Hex(after)
+	}
+	b := protocol.FileChangeBaseline{
+		Path:        filePath,
+		Existed:     existed,
+		Mode:        uint32(mode.Perm()),
+		AfterSHA256: afterHash,
+	}
+	if existed {
+		if len(orig) > maxBaselineBytes || isBinaryBytes(orig) {
+			b.Skipped = true
+			return b
+		}
+		b.Content = append([]byte(nil), orig...)
+	}
+	return b
+}
+
+func pathDedupKey(clean string) string {
+	clean = filepath.Clean(clean)
+	if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
+		return strings.ToLower(clean)
+	}
+	return clean
+}
+
+func (e *Executor) createFile(ws string, p protocol.CreateFileParams) (string, error) {
+	resp, err := e.createFileResponse(ws, p)
+	if err != nil {
+		return "", err
+	}
+	return resp.Output, nil
+}
+
+func (e *Executor) createFileResponse(ws string, p protocol.CreateFileParams) (protocol.ToolResponse, error) {
+	full, err := e.resolveHostPath(ws, p.Path)
+	if err != nil {
+		return protocol.ToolResponse{}, err
+	}
+	ruleRoot, rel, err := e.validateWriteTarget(full)
+	if err != nil {
+		return protocol.ToolResponse{}, err
+	}
+
+	afterBytes := []byte(p.Content)
+	existed := false
+	var orig []byte
+	var origMode os.FileMode
+	origSkipped := false
+
+	if ruleRoot != "" {
+		root, oErr := os.OpenRoot(ruleRoot)
+		if oErr != nil {
+			return protocol.ToolResponse{}, oErr
+		}
+		defer root.Close()
+		if info, sErr := root.Stat(rel); sErr == nil {
+			if !p.Overwrite {
+				return protocol.ToolResponse{}, fmt.Errorf("file %s already exists (pass overwrite=true to replace)", full)
+			}
+			if info.IsDir() {
+				return protocol.ToolResponse{}, fmt.Errorf("cannot overwrite directory %s", full)
+			}
+			existed = true
+			origMode = info.Mode().Perm()
+			if info.Size() > maxBaselineBytes {
+				origSkipped = true
+			} else if f, fErr := root.Open(rel); fErr == nil {
+				data, rErr := io.ReadAll(io.LimitReader(f, maxBaselineBytes+1))
+				_ = f.Close()
+				if rErr == nil {
+					orig = data
+				} else {
+					origSkipped = true
+				}
+			} else {
+				origSkipped = true
+			}
+		} else if !errors.Is(sErr, os.ErrNotExist) {
+			return protocol.ToolResponse{}, sErr
+		}
+		if err := writeFileAtomicInRoot(root, rel, afterBytes, 0o644); err != nil {
+			return protocol.ToolResponse{}, err
 		}
 	} else {
-		if _, err := os.Stat(full); err == nil && !p.Overwrite {
-			return "", fmt.Errorf("file %s already exists (pass overwrite=true to replace)", full)
+		if info, sErr := os.Stat(full); sErr == nil {
+			if !p.Overwrite {
+				return protocol.ToolResponse{}, fmt.Errorf("file %s already exists (pass overwrite=true to replace)", full)
+			}
+			if info.IsDir() {
+				return protocol.ToolResponse{}, fmt.Errorf("cannot overwrite directory %s", full)
+			}
+			existed = true
+			origMode = info.Mode().Perm()
+			if info.Size() > maxBaselineBytes {
+				origSkipped = true
+			} else if f, fErr := os.Open(full); fErr == nil {
+				data, rErr := io.ReadAll(io.LimitReader(f, maxBaselineBytes+1))
+				_ = f.Close()
+				if rErr == nil {
+					orig = data
+				} else {
+					origSkipped = true
+				}
+			} else {
+				origSkipped = true
+			}
+		} else if !errors.Is(sErr, os.ErrNotExist) {
+			return protocol.ToolResponse{}, sErr
 		}
 		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
-			return "", err
+			return protocol.ToolResponse{}, err
 		}
-		if err := writeFileAtomic(full, []byte(p.Content), 0o644); err != nil {
-			return "", err
+		if err := writeFileAtomic(full, afterBytes, 0o644); err != nil {
+			return protocol.ToolResponse{}, err
 		}
 	}
+
+	baseline := buildFileBaseline(full, existed, orig, origMode, afterBytes, false)
+	if origSkipped {
+		baseline.Skipped = true
+		baseline.Content = nil
+	}
+
 	lineCount := 0
 	if p.Content != "" {
 		lineCount = strings.Count(strings.TrimSuffix(p.Content, "\n"), "\n") + 1
 	}
-	return fmt.Sprintf("Wrote %s (%d bytes, %d lines)", full, len(p.Content), lineCount), nil
+	out := fmt.Sprintf("Wrote %s (%d bytes, %d lines)", full, len(p.Content), lineCount)
+	return protocol.ToolResponse{
+		Output:    out,
+		Baselines: []protocol.FileChangeBaseline{baseline},
+	}, nil
+}
+
+type editOpKind int
+
+const (
+	editOpText editOpKind = iota
+	editOpDelete
+	editOpMove
+)
+
+type preparedEditOp struct {
+	kind          editOpKind
+	full          string
+	ruleRoot      string
+	rel           string
+	dstFull       string
+	dstRuleRoot   string
+	dstRel        string
+	origBytes     []byte
+	origMode      os.FileMode
+	rollbackBytes []byte
+	hasRollback   bool
+	updatedBytes  []byte
+	diffStr       string
+	totalReplaced int
 }
 
 func (e *Executor) editFile(ws string, p protocol.EditFileParams) (string, error) {
-	hunks, err := fileops.NormalizeEditHunks(p.OldText, p.NewText, p.ReplaceAll, p.Edits)
+	resp, err := e.editFileResponse(ws, p)
 	if err != nil {
 		return "", err
+	}
+	return resp.Output, nil
+}
+
+func (e *Executor) editFileResponse(ws string, p protocol.EditFileParams) (protocol.ToolResponse, error) {
+	var items []protocol.EditFileParams
+	if len(p.Files) > 0 {
+		if strings.TrimSpace(p.Path) != "" || p.OldText != "" || p.NewText != "" || p.ReplaceAll || len(p.Edits) > 0 || p.Delete || strings.TrimSpace(p.MoveTo) != "" {
+			return protocol.ToolResponse{}, errors.New("cannot combine files batch with top-level path, old_text, new_text, edits, delete, or move_to")
+		}
+		if len(p.Files) > maxBatchEditFiles {
+			return protocol.ToolResponse{}, fmt.Errorf("edit_file batch supports at most %d files (got %d)", maxBatchEditFiles, len(p.Files))
+		}
+		items = p.Files
+	} else {
+		items = []protocol.EditFileParams{p}
+	}
+
+	multi := len(items) > 1
+	batchErr := func(idx int, itemPath string, err error) error {
+		if !multi || err == nil {
+			return err
+		}
+		label := strings.TrimSpace(itemPath)
+		if label == "" {
+			label = "(empty path)"
+		}
+		return fmt.Errorf("files[%d] (%s): %w", idx, label, err)
+	}
+
+	// Phase A: validate and prepare all operations in memory before touching disk.
+	seen := make(map[string]struct{}, len(items)*2)
+	ops := make([]preparedEditOp, 0, len(items))
+
+	for idx, item := range items {
+		if len(item.Files) > 0 {
+			return protocol.ToolResponse{}, batchErr(idx, item.Path, errors.New("nested files batches are not allowed"))
+		}
+		if strings.TrimSpace(item.Path) == "" {
+			return protocol.ToolResponse{}, batchErr(idx, item.Path, errors.New("path is required"))
+		}
+		full, err := e.resolveHostPath(ws, item.Path)
+		if err != nil {
+			return protocol.ToolResponse{}, batchErr(idx, item.Path, err)
+		}
+		srcKey := pathDedupKey(full)
+		if _, dup := seen[srcKey]; dup {
+			return protocol.ToolResponse{}, batchErr(idx, item.Path, fmt.Errorf("duplicate path in edit_file batch: %s", full))
+		}
+		seen[srcKey] = struct{}{}
+
+		ruleRoot, rel, err := e.validateWriteTarget(full)
+		if err != nil {
+			return protocol.ToolResponse{}, batchErr(idx, item.Path, err)
+		}
+
+		isDelete := item.Delete
+		isMove := strings.TrimSpace(item.MoveTo) != ""
+		hasTextEdit := item.OldText != "" || len(item.Edits) > 0
+		hasExtraTextFields := item.NewText != "" || item.ReplaceAll
+
+		modes := 0
+		if isDelete {
+			modes++
+		}
+		if isMove {
+			modes++
+		}
+		if hasTextEdit {
+			modes++
+		}
+		if modes > 1 || ((isDelete || isMove) && hasExtraTextFields) {
+			return protocol.ToolResponse{}, batchErr(idx, item.Path, fmt.Errorf("edit_file for %s: delete, move_to, and text edits are mutually exclusive", full))
+		}
+
+		switch {
+		case isDelete:
+			orig, rollback, hasRollback, mode, err := readRegularFileBaseline(ruleRoot, rel, full, multi)
+			if err != nil {
+				return protocol.ToolResponse{}, batchErr(idx, item.Path, err)
+			}
+			ops = append(ops, preparedEditOp{
+				kind:          editOpDelete,
+				full:          full,
+				ruleRoot:      ruleRoot,
+				rel:           rel,
+				origBytes:     orig,
+				origMode:      mode,
+				rollbackBytes: rollback,
+				hasRollback:   hasRollback,
+			})
+
+		case isMove:
+			dstFull, err := e.resolveHostPath(ws, item.MoveTo)
+			if err != nil {
+				return protocol.ToolResponse{}, batchErr(idx, item.Path, err)
+			}
+			dstKey := pathDedupKey(dstFull)
+			if srcKey == dstKey {
+				return protocol.ToolResponse{}, batchErr(idx, item.Path, fmt.Errorf("cannot move %s onto itself", full))
+			}
+			if _, dup := seen[dstKey]; dup {
+				return protocol.ToolResponse{}, batchErr(idx, item.Path, fmt.Errorf("duplicate path in edit_file batch: %s", dstFull))
+			}
+			seen[dstKey] = struct{}{}
+
+			dstRuleRoot, dstRel, err := e.validateWriteTarget(dstFull)
+			if err != nil {
+				return protocol.ToolResponse{}, batchErr(idx, item.Path, err)
+			}
+			orig, _, _, mode, err := readRegularFileBaseline(ruleRoot, rel, full, false)
+			if err != nil {
+				return protocol.ToolResponse{}, batchErr(idx, item.Path, err)
+			}
+			if err := ensureNotExists(dstRuleRoot, dstRel, dstFull); err != nil {
+				return protocol.ToolResponse{}, batchErr(idx, item.Path, err)
+			}
+			ops = append(ops, preparedEditOp{
+				kind:        editOpMove,
+				full:        full,
+				ruleRoot:    ruleRoot,
+				rel:         rel,
+				dstFull:     dstFull,
+				dstRuleRoot: dstRuleRoot,
+				dstRel:      dstRel,
+				origBytes:   orig,
+				origMode:    mode,
+			})
+
+		default:
+			hunks, err := fileops.NormalizeEditHunks(item.OldText, item.NewText, item.ReplaceAll, item.Edits)
+			if err != nil {
+				return protocol.ToolResponse{}, batchErr(idx, item.Path, err)
+			}
+			orig, mode, err := readRegularFileForEdit(ruleRoot, rel, full)
+			if err != nil {
+				return protocol.ToolResponse{}, batchErr(idx, item.Path, err)
+			}
+			updated, diffStr, totalReplaced, err := fileops.ApplyEdits(full, string(orig), hunks)
+			if err != nil {
+				return protocol.ToolResponse{}, batchErr(idx, item.Path, err)
+			}
+			ops = append(ops, preparedEditOp{
+				kind:          editOpText,
+				full:          full,
+				ruleRoot:      ruleRoot,
+				rel:           rel,
+				origBytes:     orig,
+				origMode:      mode,
+				updatedBytes:  []byte(updated),
+				diffStr:       diffStr,
+				totalReplaced: totalReplaced,
+			})
+		}
+	}
+
+	// Phase B: apply all prepared operations, rolling back in reverse order on failure.
+	applied := 0
+	var applyErr error
+	for i := range ops {
+		if err := applyPreparedEditOp(&ops[i]); err != nil {
+			applyErr = batchErr(i, items[i].Path, err)
+			break
+		}
+		applied++
+	}
+	if applyErr != nil {
+		var rollbackErrs []string
+		for i := applied - 1; i >= 0; i-- {
+			if rbErr := rollbackPreparedEditOp(&ops[i]); rbErr != nil {
+				rollbackErrs = append(rollbackErrs, fmt.Sprintf("%s: %v", ops[i].full, rbErr))
+			}
+		}
+		if len(rollbackErrs) > 0 {
+			return protocol.ToolResponse{}, fmt.Errorf("%w (rollback failed for %s)", applyErr, strings.Join(rollbackErrs, "; "))
+		}
+		return protocol.ToolResponse{}, applyErr
+	}
+
+	// Phase C: format combined output and build baselines.
+	parts := make([]string, 0, len(ops))
+	baselines := make([]protocol.FileChangeBaseline, 0, len(ops))
+	for _, op := range ops {
+		switch op.kind {
+		case editOpText:
+			diffStr := op.diffStr
+			if diffStr == "" {
+				diffStr = "(no textual diff)"
+			}
+			parts = append(parts, fmt.Sprintf("Updated %s (%d replacement(s)).\n%s", op.full, op.totalReplaced, diffStr))
+			baselines = append(baselines, buildFileBaseline(op.full, true, op.origBytes, op.origMode, op.updatedBytes, false))
+
+		case editOpDelete:
+			parts = append(parts, formatDeleteOutput(op.full, op.origBytes))
+			baselines = append(baselines, buildFileBaseline(op.full, true, op.origBytes, op.origMode, nil, true))
+
+		case editOpMove:
+			parts = append(parts, fmt.Sprintf("Moved %s -> %s.", op.full, op.dstFull))
+			srcBase := buildFileBaseline(op.full, true, op.origBytes, op.origMode, nil, true)
+			var dstBase protocol.FileChangeBaseline
+			if srcBase.Skipped {
+				dstBase = protocol.FileChangeBaseline{
+					Path:    op.dstFull,
+					Existed: false,
+					Skipped: true,
+				}
+			} else {
+				dstBase = buildFileBaseline(op.dstFull, false, nil, 0, op.origBytes, false)
+				dstBase.LinkedPath = op.full
+			}
+			baselines = append(baselines, srcBase, dstBase)
+		}
+	}
+
+	combined := strings.Join(parts, "\n\n")
+	uiOut := fileops.TrimUTF8End(combined, maxUIOutputBytes)
+	llmOut := e.spillIfLarge(combined, "diff")
+	return protocol.ToolResponse{
+		Output:    llmOut,
+		UIOutput:  uiOut,
+		Baselines: baselines,
+	}, nil
+}
+
+// readRegularFileBaseline verifies via Lstat that the target exists and is a regular file
+// (never a directory or symlink), then reads up to maxBaselineBytes+1 bytes for baseline
+// capture. When captureRollback is true and the file fits within fileops.MaxReadBytes, it
+// also returns the full bytes for mid-batch rollback.
+func readRegularFileBaseline(ruleRoot, rel, full string, captureRollback bool) (baseline []byte, rollback []byte, hasRollback bool, mode os.FileMode, err error) {
+	mode = os.FileMode(0o644)
+	var root *os.Root
+	var info os.FileInfo
+	if ruleRoot != "" {
+		root, err = os.OpenRoot(ruleRoot)
+		if err != nil {
+			return nil, nil, false, 0, err
+		}
+		defer root.Close()
+		info, err = root.Lstat(rel)
+	} else {
+		info, err = os.Lstat(full)
+	}
+	if err != nil {
+		return nil, nil, false, 0, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, nil, false, 0, fmt.Errorf("target must be a regular file (not a directory or symlink): %s", full)
+	}
+	if info.Mode().Perm() != 0 {
+		mode = info.Mode().Perm()
+	}
+
+	var f *os.File
+	if root != nil {
+		f, err = root.Open(rel)
+	} else {
+		f, err = os.Open(full)
+	}
+	if err != nil {
+		return nil, nil, false, 0, err
+	}
+	defer f.Close()
+
+	sample, err := io.ReadAll(io.LimitReader(f, maxBaselineBytes+1))
+	if err != nil {
+		return nil, nil, false, 0, err
+	}
+	if !captureRollback {
+		return sample, nil, false, mode, nil
+	}
+	if len(sample) <= maxBaselineBytes {
+		return sample, sample, true, mode, nil
+	}
+	if info.Size() <= fileops.MaxReadBytes {
+		remLimit := int64(fileops.MaxReadBytes) - int64(len(sample))
+		rest, rErr := io.ReadAll(io.LimitReader(f, remLimit+1))
+		if rErr == nil && int64(len(sample)+len(rest)) <= fileops.MaxReadBytes {
+			fullData := make([]byte, len(sample)+len(rest))
+			copy(fullData, sample)
+			copy(fullData[len(sample):], rest)
+			return sample, fullData, true, mode, nil
+		}
+	}
+	return sample, nil, false, mode, nil
+}
+
+func readRegularFileForEdit(ruleRoot, rel, full string) ([]byte, os.FileMode, error) {
+	mode := os.FileMode(0o644)
+	if ruleRoot != "" {
+		root, err := os.OpenRoot(ruleRoot)
+		if err != nil {
+			return nil, 0, err
+		}
+		defer root.Close()
+		info, err := root.Stat(rel)
+		if err != nil {
+			return nil, 0, err
+		}
+		if !info.Mode().IsRegular() {
+			return nil, 0, fmt.Errorf("not a regular file: %s", full)
+		}
+		if info.Mode().Perm() != 0 {
+			mode = info.Mode().Perm()
+		}
+		data, err := readFileBoundedInRoot(root, rel, full, fileops.MaxReadBytes)
+		return data, mode, err
+	}
+	info, err := os.Stat(full)
+	if err != nil {
+		return nil, 0, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, 0, fmt.Errorf("not a regular file: %s", full)
+	}
+	if info.Mode().Perm() != 0 {
+		mode = info.Mode().Perm()
+	}
+	data, err := readFileBounded(full, fileops.MaxReadBytes)
+	return data, mode, err
+}
+
+func ensureNotExists(ruleRoot, rel, full string) error {
+	if ruleRoot != "" {
+		root, err := os.OpenRoot(ruleRoot)
+		if err != nil {
+			return err
+		}
+		defer root.Close()
+		if _, err := root.Lstat(rel); err == nil {
+			return fmt.Errorf("destination %s already exists", full)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return nil
+	}
+	if _, err := os.Lstat(full); err == nil {
+		return fmt.Errorf("destination %s already exists", full)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+func writeTargetFile(ruleRoot, rel, full string, data []byte, mode os.FileMode) error {
+	if mode == 0 {
+		mode = 0o644
+	}
+	if ruleRoot != "" {
+		root, err := os.OpenRoot(ruleRoot)
+		if err != nil {
+			return err
+		}
+		defer root.Close()
+		return writeFileAtomicInRoot(root, rel, data, mode)
+	}
+	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+		return err
+	}
+	return writeFileAtomic(full, data, mode)
+}
+
+func removeTargetFile(ruleRoot, rel, full string) error {
+	if ruleRoot != "" {
+		root, err := os.OpenRoot(ruleRoot)
+		if err != nil {
+			return err
+		}
+		defer root.Close()
+		return root.Remove(rel)
+	}
+	return os.Remove(full)
+}
+
+func isCrossDeviceErr(err error) bool {
+	if errors.Is(err, syscall.EXDEV) {
+		return true
+	}
+	// Windows returns ERROR_NOT_SAME_DEVICE (17) on cross-drive renames.
+	return runtime.GOOS == "windows" && errors.Is(err, syscall.Errno(17))
+}
+
+func copyTargetFileAtomic(srcRuleRoot, srcRel, srcFull, dstRuleRoot, dstRel, dstFull string, mode os.FileMode) error {
+	if mode == 0 {
+		mode = 0o644
+	}
+	var srcRoot *os.Root
+	var srcFile *os.File
+	var err error
+	if srcRuleRoot != "" {
+		srcRoot, err = os.OpenRoot(srcRuleRoot)
+		if err != nil {
+			return err
+		}
+		defer srcRoot.Close()
+		srcFile, err = srcRoot.Open(srcRel)
+	} else {
+		srcFile, err = os.Open(srcFull)
+	}
+	if err != nil {
+		return err
+	}
+	defer srcFile.Close()
+
+	if dstRuleRoot != "" {
+		dstRoot, err := os.OpenRoot(dstRuleRoot)
+		if err != nil {
+			return err
+		}
+		defer dstRoot.Close()
+		return writeReaderAtomicInRoot(dstRoot, dstRel, srcFile, mode)
+	}
+	if err := os.MkdirAll(filepath.Dir(dstFull), 0o755); err != nil {
+		return err
+	}
+	return writeReaderAtomic(dstFull, srcFile, mode)
+}
+
+func moveTargetFile(srcRuleRoot, srcRel, srcFull, dstRuleRoot, dstRel, dstFull string, mode os.FileMode) error {
+	if srcRuleRoot == "" && dstRuleRoot == "" {
+		if err := os.MkdirAll(filepath.Dir(dstFull), 0o755); err != nil {
+			return err
+		}
+		err := os.Rename(srcFull, dstFull)
+		if err == nil {
+			return nil
+		}
+		if !isCrossDeviceErr(err) {
+			return err
+		}
+	} else if srcRuleRoot != "" && srcRuleRoot == dstRuleRoot {
+		root, err := os.OpenRoot(srcRuleRoot)
+		if err != nil {
+			return err
+		}
+		cleanDstRel := filepath.Clean(dstRel)
+		if dir := filepath.Dir(cleanDstRel); dir != "." && dir != "" {
+			if err := root.MkdirAll(dir, 0o755); err != nil {
+				_ = root.Close()
+				return err
+			}
+		}
+		err = root.Rename(filepath.Clean(srcRel), cleanDstRel)
+		_ = root.Close()
+		if err == nil {
+			return nil
+		}
+		if !isCrossDeviceErr(err) {
+			return err
+		}
+	}
+
+	if err := copyTargetFileAtomic(srcRuleRoot, srcRel, srcFull, dstRuleRoot, dstRel, dstFull, mode); err != nil {
+		return err
+	}
+	if err := removeTargetFile(srcRuleRoot, srcRel, srcFull); err != nil {
+		_ = removeTargetFile(dstRuleRoot, dstRel, dstFull)
+		return err
+	}
+	return nil
+}
+
+func applyPreparedEditOp(op *preparedEditOp) error {
+	switch op.kind {
+	case editOpText:
+		return writeTargetFile(op.ruleRoot, op.rel, op.full, op.updatedBytes, op.origMode)
+	case editOpDelete:
+		return removeTargetFile(op.ruleRoot, op.rel, op.full)
+	case editOpMove:
+		return moveTargetFile(op.ruleRoot, op.rel, op.full, op.dstRuleRoot, op.dstRel, op.dstFull, op.origMode)
+	default:
+		return errors.New("unknown edit operation")
+	}
+}
+
+func rollbackPreparedEditOp(op *preparedEditOp) error {
+	switch op.kind {
+	case editOpText:
+		return writeTargetFile(op.ruleRoot, op.rel, op.full, op.origBytes, op.origMode)
+	case editOpDelete:
+		if !op.hasRollback {
+			return fmt.Errorf("deleted file exceeds %d-byte rollback buffer", fileops.MaxReadBytes)
+		}
+		return writeTargetFile(op.ruleRoot, op.rel, op.full, op.rollbackBytes, op.origMode)
+	case editOpMove:
+		return moveTargetFile(op.dstRuleRoot, op.dstRel, op.dstFull, op.ruleRoot, op.rel, op.full, op.origMode)
+	default:
+		return errors.New("unknown edit operation")
+	}
+}
+
+func formatDeleteOutput(full string, orig []byte) string {
+	const maxDeleteDiffBytes = 64 * 1024
+	if len(orig) == 0 || len(orig) > maxDeleteDiffBytes || isBinaryBytes(orig) {
+		return fmt.Sprintf("Deleted %s.", full)
+	}
+	base := path.Base(strings.ReplaceAll(full, "\\", "/"))
+	diffStr, err := difflib.GetUnifiedDiffString(difflib.UnifiedDiff{
+		A:        difflib.SplitLines(string(orig)),
+		B:        nil,
+		FromFile: "a/" + base,
+		ToFile:   "/dev/null",
+		Context:  2,
+	})
+	if err != nil || diffStr == "" {
+		return fmt.Sprintf("Deleted %s.", full)
+	}
+	return fmt.Sprintf("Deleted %s.\n%s", full, diffStr)
+}
+
+func (e *Executor) revertFile(ws string, p protocol.RevertFileParams) error {
+	if strings.TrimSpace(p.Path) == "" {
+		return errors.New("path is required")
 	}
 	full, err := e.resolveHostPath(ws, p.Path)
 	if err != nil {
-		return "", err
+		return err
 	}
 	ruleRoot, rel, err := e.validateWriteTarget(full)
 	if err != nil {
-		return "", err
+		return err
 	}
-	mode := os.FileMode(0o644)
-	var raw []byte
+
 	var root *os.Root
 	if ruleRoot != "" {
 		root, err = os.OpenRoot(ruleRoot)
 		if err != nil {
-			return "", err
+			return err
 		}
 		defer root.Close()
-		if info, sErr := root.Stat(rel); sErr == nil && info.Mode().Perm() != 0 {
-			mode = info.Mode().Perm()
-		}
-		raw, err = readFileBoundedInRoot(root, rel, full, fileops.MaxReadBytes)
+	}
+
+	curExists := false
+	curSHA := ""
+	var info os.FileInfo
+	var sErr error
+	if root != nil {
+		info, sErr = root.Lstat(rel)
 	} else {
-		if info, sErr := os.Stat(full); sErr == nil && info.Mode().Perm() != 0 {
-			mode = info.Mode().Perm()
+		info, sErr = os.Lstat(full)
+	}
+	if sErr == nil {
+		if info.IsDir() {
+			return fmt.Errorf("cannot revert %s: target is a directory", full)
 		}
-		raw, err = readFileBounded(full, fileops.MaxReadBytes)
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("cannot revert %s: target is not a regular file", full)
+		}
+		curExists = true
+		if !p.Force {
+			var curBytes []byte
+			if root != nil {
+				curBytes, err = readFileBoundedInRoot(root, rel, full, fileops.MaxReadBytes)
+			} else {
+				curBytes, err = readFileBounded(full, fileops.MaxReadBytes)
+			}
+			if err != nil {
+				if errors.Is(err, errFileExceedsMaxReadSize) {
+					return fmt.Errorf("conflict: %s exceeds readable size and has changed since the agent last edited it", full)
+				}
+				return err
+			}
+			curSHA = sha256Hex(curBytes)
+		}
+	} else if !errors.Is(sErr, os.ErrNotExist) {
+		return sErr
 	}
-	if err != nil {
-		return "", err
+
+	if !p.Force && curSHA != p.ExpectedSHA256 {
+		return fmt.Errorf("conflict: %s has changed since the agent last edited it", full)
 	}
-	orig := string(raw)
-	updated, diffStr, totalReplaced, err := fileops.ApplyEdits(full, orig, hunks)
-	if err != nil {
-		return "", err
+
+	if p.Existed {
+		mode := os.FileMode(p.Mode).Perm()
+		if mode == 0 {
+			mode = 0o644
+		}
+		if root != nil {
+			return writeFileAtomicInRoot(root, rel, p.Content, mode)
+		}
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			return err
+		}
+		return writeFileAtomic(full, p.Content, mode)
+	}
+
+	if !curExists {
+		return nil
 	}
 	if root != nil {
-		if err := writeFileAtomicInRoot(root, rel, []byte(updated), mode); err != nil {
-			return "", err
+		if err := root.Remove(rel); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
 		}
-	} else {
-		if err := writeFileAtomic(full, []byte(updated), mode); err != nil {
-			return "", err
-		}
+		return nil
 	}
-	if diffStr == "" {
-		diffStr = "(no textual diff)"
+	if err := os.Remove(full); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
-	return e.spillIfLarge(fmt.Sprintf("Updated %s (%d replacement(s)).\n%s", full, totalReplaced, diffStr), "diff"), nil
+	return nil
 }
 
 func newShellCommand(ctx context.Context, dir, command string) *exec.Cmd {
@@ -1186,38 +1978,65 @@ type hostSkill struct {
 	Description string
 	Path        string
 	Body        string
+	AllowedRoot string
 }
 
 func discoverHostSkills(ws, home string) []hostSkill {
 	if strings.TrimSpace(home) == "" {
 		home, _ = os.UserHomeDir()
 	}
-	dirs := []string{
-		filepath.Join(ws, ".agents", "skills"),
-		filepath.Join(ws, ".gemini", "skills"),
+
+	type skillRoot struct {
+		dir         string
+		isPlugins   bool
+		overrides   map[string]bool
+		allowedRoot string
+	}
+	roots := []skillRoot{
+		{dir: filepath.Join(ws, ".agents", "skills"), allowedRoot: ws},
+		{dir: filepath.Join(ws, ".gemini", "skills"), allowedRoot: ws},
+		{dir: filepath.Join(ws, ".agents", "plugins"), isPlugins: true, allowedRoot: ws},
 	}
 	if home != "" {
-		dirs = append(dirs,
-			filepath.Join(home, ".agents", "skills"),
-			filepath.Join(home, ".gemini", "skills"),
-			filepath.Join(home, ".gemini", "config", "plugins"),
+		geminiCfgDir := filepath.Join(home, ".gemini", "config")
+		roots = append(roots,
+			skillRoot{dir: filepath.Join(home, ".agents", "skills")},
+			skillRoot{dir: filepath.Join(home, ".gemini", "skills")},
+			skillRoot{
+				dir:       filepath.Join(geminiCfgDir, "plugins"),
+				isPlugins: true,
+				overrides: agentcfg.LoadPluginOverrides(geminiCfgDir),
+			},
 		)
 	}
+
+	deniedDirs := agentcfg.DefaultDeniedDirs(home)
 	seen := make(map[string]struct{})
 	var skills []hostSkill
-	for _, base := range dirs {
+	for _, r := range roots {
+		base := filepath.Clean(r.dir)
 		info, err := os.Stat(base)
 		if err != nil || !info.IsDir() {
 			continue
 		}
+		walkOpts := agentcfg.WalkOptions{
+			MaxDepth:    16,
+			MaxFiles:    2000,
+			SkipHidden:  true,
+			DeniedDirs:  deniedDirs,
+			AllowedRoot: r.allowedRoot,
+			HomeDir:     home,
+		}
 		var skillPaths []string
-		_ = filepath.WalkDir(base, func(p string, d os.DirEntry, wErr error) error {
+		_ = agentcfg.WalkFollowingSymlinks(base, walkOpts, func(p string, d os.DirEntry, wErr error) error {
 			if wErr != nil {
 				return nil
 			}
 			if d.IsDir() {
-				if p != base && strings.HasPrefix(d.Name(), ".") {
-					return filepath.SkipDir
+				if r.isPlugins && filepath.Dir(p) == base {
+					if !agentcfg.IsPluginEnabled(p, d.Name(), r.overrides) {
+						return filepath.SkipDir
+					}
 				}
 				return nil
 			}
@@ -1228,28 +2047,15 @@ func discoverHostSkills(ws, home string) []hostSkill {
 		})
 		sort.Strings(skillPaths)
 		for _, skillFile := range skillPaths {
-			raw, err := os.ReadFile(skillFile)
+			raw, err := readFileBounded(skillFile, 256*1024)
 			if err != nil {
 				continue
 			}
-			name := filepath.Base(filepath.Dir(skillFile))
-			desc := ""
 			text := string(raw)
-			norm := strings.ReplaceAll(text, "\r\n", "\n")
-			if strings.HasPrefix(norm, "---\n") {
-				if idx := strings.Index(norm[4:], "\n---"); idx >= 0 {
-					for _, line := range strings.Split(norm[4:4+idx], "\n") {
-						if k, v, ok := strings.Cut(line, ":"); ok {
-							k = strings.TrimSpace(k)
-							v = strings.Trim(strings.TrimSpace(v), `"'`)
-							if k == "name" && v != "" {
-								name = v
-							} else if k == "description" {
-								desc = v
-							}
-						}
-					}
-				}
+			fm := agentcfg.ParseFrontmatter(text)
+			name := filepath.Base(filepath.Dir(skillFile))
+			if fm.Name != "" {
+				name = fm.Name
 			}
 			key := strings.ToLower(name)
 			if _, dup := seen[key]; dup {
@@ -1258,9 +2064,10 @@ func discoverHostSkills(ws, home string) []hostSkill {
 			seen[key] = struct{}{}
 			skills = append(skills, hostSkill{
 				Name:        name,
-				Description: desc,
+				Description: fm.Description,
 				Path:        skillFile,
 				Body:        text,
+				AllowedRoot: r.allowedRoot,
 			})
 		}
 	}
@@ -1275,14 +2082,24 @@ func (e *Executor) readSkill(ws, name string) (string, error) {
 	if name == "" {
 		return "", errors.New("skill name is required")
 	}
-	skills := discoverHostSkills(ws, e.effectiveHomeDir())
+	home := e.effectiveHomeDir()
+	skills := discoverHostSkills(ws, home)
+	deniedDirs := agentcfg.DefaultDeniedDirs(home)
 	var avail []string
 	for _, sk := range skills {
 		avail = append(avail, sk.Name)
 		if strings.EqualFold(sk.Name, name) {
+			walkOpts := agentcfg.WalkOptions{
+				MaxDepth:    16,
+				MaxFiles:    2000,
+				SkipHidden:  true,
+				DeniedDirs:  deniedDirs,
+				AllowedRoot: sk.AllowedRoot,
+				HomeDir:     home,
+			}
 			var siblings []string
 			skillDir := filepath.Dir(sk.Path)
-			_ = filepath.WalkDir(skillDir, func(p string, d os.DirEntry, err error) error {
+			_ = agentcfg.WalkFollowingSymlinks(skillDir, walkOpts, func(p string, d os.DirEntry, err error) error {
 				if err == nil && !d.IsDir() {
 					if rel, rErr := filepath.Rel(skillDir, p); rErr == nil {
 						relSlash := filepath.ToSlash(rel)
@@ -1309,8 +2126,6 @@ func (e *Executor) readSkill(ws, name string) (string, error) {
 	return "", fmt.Errorf("skill %q not found; available: %s", name, availStr)
 }
 
-const maxRuleDocBytes = 256 * 1024
-
 func (e *Executor) checkJailedWorkspace(ws string) error {
 	policy := e.Policy()
 	if policy.SecurityMode != SecurityModeJailed {
@@ -1318,6 +2133,110 @@ func (e *Executor) checkJailedWorkspace(ws string) error {
 	}
 	_, _, err := matchJailedRule(ws, false, policy, e.effectiveHomeDir())
 	return err
+}
+
+func collectMarkdownFilesInDir(dir string, denied []string, allowedRoot, homeDir string) []string {
+	cleanDir := filepath.Clean(dir)
+	info, err := os.Stat(cleanDir)
+	if err != nil || !info.IsDir() {
+		return nil
+	}
+	var files []string
+	walkOpts := agentcfg.WalkOptions{
+		MaxDepth:    1,
+		MaxFiles:    2000,
+		SkipHidden:  true,
+		DeniedDirs:  denied,
+		AllowedRoot: allowedRoot,
+		HomeDir:     homeDir,
+	}
+	_ = agentcfg.WalkFollowingSymlinks(cleanDir, walkOpts, func(p string, d os.DirEntry, wErr error) error {
+		if wErr != nil || d.IsDir() {
+			return nil
+		}
+		if strings.HasSuffix(strings.ToLower(d.Name()), ".md") {
+			files = append(files, p)
+		}
+		return nil
+	})
+	sort.Strings(files)
+	return files
+}
+
+func collectPluginRuleFiles(pluginsDir string, overrides map[string]bool, denied []string, allowedRoot, homeDir string) []string {
+	base := filepath.Clean(pluginsDir)
+	info, err := os.Stat(base)
+	if err != nil || !info.IsDir() {
+		return nil
+	}
+	type pluginEntry struct {
+		name string
+		dir  string
+	}
+	var plugins []pluginEntry
+	walkOpts := agentcfg.WalkOptions{
+		MaxDepth:    1,
+		MaxFiles:    2000,
+		SkipHidden:  true,
+		DeniedDirs:  denied,
+		AllowedRoot: allowedRoot,
+		HomeDir:     homeDir,
+	}
+	_ = agentcfg.WalkFollowingSymlinks(base, walkOpts, func(p string, d os.DirEntry, wErr error) error {
+		if wErr != nil || !d.IsDir() {
+			return nil
+		}
+		if filepath.Clean(p) == base {
+			return nil
+		}
+		if agentcfg.IsPluginEnabled(p, d.Name(), overrides) {
+			plugins = append(plugins, pluginEntry{name: d.Name(), dir: p})
+		}
+		return filepath.SkipDir
+	})
+	sort.Slice(plugins, func(i, j int) bool {
+		return plugins[i].name < plugins[j].name
+	})
+
+	var files []string
+	for _, pl := range plugins {
+		files = append(files, collectMarkdownFilesInDir(filepath.Join(pl.dir, "rules"), denied, allowedRoot, homeDir)...)
+	}
+	return files
+}
+
+func readRuleCandidate(rp string, precedence int, denied []string) (agentcfg.RuleCandidate, bool) {
+	cleanRP := filepath.Clean(rp)
+	canon, err := filepath.EvalSymlinks(cleanRP)
+	if err != nil {
+		canon = cleanRP
+	} else {
+		canon = filepath.Clean(canon)
+	}
+	for _, d := range denied {
+		if fileops.IsWithinDir(cleanRP, d) || fileops.IsWithinDir(canon, d) {
+			return agentcfg.RuleCandidate{}, false
+		}
+	}
+	f, err := os.Open(cleanRP)
+	if err != nil {
+		return agentcfg.RuleCandidate{}, false
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return agentcfg.RuleCandidate{}, false
+	}
+	data, err := io.ReadAll(io.LimitReader(f, agentcfg.MaxRuleFileBytes+4096))
+	if err != nil {
+		return agentcfg.RuleCandidate{}, false
+	}
+	return agentcfg.RuleCandidate{
+		Path:          cleanRP,
+		CanonicalPath: canon,
+		Content:       string(data),
+		Precedence:    precedence,
+	}, true
 }
 
 func (e *Executor) buildSnapshot(ctx context.Context, ws string) protocol.WorkspaceSnapshot {
@@ -1347,42 +2266,58 @@ func (e *Executor) buildSnapshot(ctx context.Context, ws string) protocol.Worksp
 	}
 
 	home := e.effectiveHomeDir()
-	ruleCandidates := []string{
-		filepath.Join(ws, "AGENTS.md"),
-		filepath.Join(ws, "GEMINI.md"),
+	denied := append(agentcfg.DefaultDeniedDirs(home), e.deniedConfigDirs()...)
+	var candidates []agentcfg.RuleCandidate
+	addRuleFile := func(rp string, precedence int) {
+		if cand, ok := readRuleCandidate(rp, precedence, denied); ok {
+			candidates = append(candidates, cand)
+		}
 	}
-	ruleDirs := []string{
+
+	// Precedence 0: workspace root AGENTS.md and GEMINI.md (must remain inside ws).
+	cleanWS := filepath.Clean(ws)
+	resolvedWS := evalSymlinksBestEffort(cleanWS)
+	addWorkspaceRootRuleFile := func(rp string) {
+		resolved := evalSymlinksBestEffort(rp)
+		if !fileops.IsWithinDir(resolved, cleanWS) && !fileops.IsWithinDir(resolved, resolvedWS) {
+			return
+		}
+		addRuleFile(rp, 0)
+	}
+	addWorkspaceRootRuleFile(filepath.Join(ws, "AGENTS.md"))
+	addWorkspaceRootRuleFile(filepath.Join(ws, "GEMINI.md"))
+
+	// Precedence 1: workspace rule directories.
+	for _, dir := range []string{
 		filepath.Join(ws, "rules"),
 		filepath.Join(ws, ".agents", "rules"),
 		filepath.Join(ws, ".gemini", "rules"),
+	} {
+		for _, rp := range collectMarkdownFilesInDir(dir, denied, ws, home) {
+			addRuleFile(rp, 1)
+		}
 	}
+
+	// Precedence 2: user-global rules under ~/.gemini/config/rules.
 	if home != "" {
-		ruleDirs = append(ruleDirs, filepath.Join(home, ".gemini", "config", "rules"))
-	}
-	for _, dir := range ruleDirs {
-		if matches, err := filepath.Glob(filepath.Join(dir, "*.md")); err == nil {
-			sort.Strings(matches)
-			ruleCandidates = append(ruleCandidates, matches...)
+		for _, rp := range collectMarkdownFilesInDir(filepath.Join(home, ".gemini", "config", "rules"), denied, "", home) {
+			addRuleFile(rp, 2)
 		}
 	}
-	seenRules := make(map[string]struct{}, len(ruleCandidates))
-	for _, rp := range ruleCandidates {
-		cleanRP := filepath.Clean(rp)
-		if _, dup := seenRules[cleanRP]; dup {
-			continue
+
+	// Precedence 3: enabled plugin rules (user and workspace plugins, deterministically sorted).
+	if home != "" {
+		geminiCfgDir := filepath.Join(home, ".gemini", "config")
+		overrides := agentcfg.LoadPluginOverrides(geminiCfgDir)
+		for _, rp := range collectPluginRuleFiles(filepath.Join(geminiCfgDir, "plugins"), overrides, denied, "", home) {
+			addRuleFile(rp, 3)
 		}
-		seenRules[cleanRP] = struct{}{}
-		f, err := os.Open(cleanRP)
-		if err != nil {
-			continue
-		}
-		data, rErr := io.ReadAll(io.LimitReader(f, maxRuleDocBytes))
-		_ = f.Close()
-		if rErr != nil {
-			continue
-		}
-		snap.Rules = append(snap.Rules, protocol.RuleDoc{Path: cleanRP, Content: string(data)})
 	}
+	for _, rp := range collectPluginRuleFiles(filepath.Join(ws, ".agents", "plugins"), nil, denied, ws, home) {
+		addRuleFile(rp, 3)
+	}
+
+	snap.Rules = agentcfg.SelectRules(candidates, agentcfg.HostWorkspaceCandidates(ws), home)
 
 	for _, sk := range discoverHostSkills(ws, home) {
 		snap.Skills = append(snap.Skills, protocol.SkillSummary{

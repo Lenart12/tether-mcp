@@ -27,17 +27,23 @@ func (stubRuntime) Spawn(_ context.Context, opts sandbox.SpawnOptions) (*sandbox
 	return &sandbox.SpawnResult{ContainerID: "cid-1", Image: "tether-sandbox:latest", Workspace: "/workspace"}, nil
 }
 func (stubRuntime) Remove(context.Context, string) error { return nil }
-func (stubRuntime) Snapshot(_ context.Context, _, ws string) (*protocol.WorkspaceSnapshot, error) {
+func (stubRuntime) Snapshot(_ context.Context, _, ws, _ string) (*protocol.WorkspaceSnapshot, error) {
 	return &protocol.WorkspaceSnapshot{Workspace: ws}, nil
 }
 func (stubRuntime) ViewFile(_ context.Context, _, _ string, p protocol.ViewFileParams) (string, *protocol.Image, error) {
 	return "File: " + p.Path, nil, nil
 }
-func (stubRuntime) CreateFile(_ context.Context, _, _ string, p protocol.CreateFileParams) (string, error) {
-	return "Wrote " + p.Path, nil
+func (stubRuntime) SearchFiles(_ context.Context, _, _ string, p protocol.SearchFilesParams) (string, error) {
+	return "match: " + p.Pattern, nil
 }
-func (stubRuntime) EditFile(_ context.Context, _, _ string, p protocol.EditFileParams) (string, error) {
-	return "Edited " + p.Path, nil
+func (stubRuntime) CreateFile(_ context.Context, _, _ string, p protocol.CreateFileParams) (protocol.ToolResponse, error) {
+	return protocol.ToolResponse{Output: "Wrote " + p.Path}, nil
+}
+func (stubRuntime) EditFile(_ context.Context, _, _ string, p protocol.EditFileParams) (protocol.ToolResponse, error) {
+	return protocol.ToolResponse{Output: "Edited " + p.Path, UIOutput: "Edited " + p.Path + "\n--- a/x\n+++ b/x\n"}, nil
+}
+func (stubRuntime) RevertFile(context.Context, string, string, protocol.RevertFileParams) error {
+	return nil
 }
 func (stubRuntime) RunCommand(_ context.Context, _, _, _ string, p protocol.RunCommandParams) (string, error) {
 	return "exit=0\n" + p.Command, nil
@@ -722,5 +728,101 @@ func TestMCPViewFileBatch(t *testing.T) {
 	}
 	if res = call(`[` + strings.Repeat(`{"path":"a.go"},`, maxViewFiles) + `{"path":"a.go"}]`); !res.IsError {
 		t.Fatalf("oversized batch should be rejected: %+v", res)
+	}
+}
+
+type spilledDiffRuntime struct{ stubRuntime }
+
+func (spilledDiffRuntime) EditFile(_ context.Context, _, _ string, p protocol.EditFileParams) (protocol.ToolResponse, error) {
+	return protocol.ToolResponse{
+		Output:   "spilled-preview",
+		UIOutput: "full-unspilled-diff-for-ui",
+	}, nil
+}
+
+func TestMCPSearchFilesEditLogOutputAndLongPollRunningRow(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "caps.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	authSrv, err := auth.NewServer(ctx, st, auth.Config{PublicURL: "https://tether.test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, _ := st.UpsertUserByGoogleSub(ctx, store.User{ID: "u1", GoogleSub: "sub1", Email: "dev@test"})
+	tok, _ := authSrv.MintAccessToken(u, "mcp")
+
+	b := broker.New(st, spilledDiffRuntime{}, broker.Config{DefaultWorkspace: "/workspace", IdleTTL: 30 * time.Minute})
+	mcpHandler := authSrv.RequireAuth(NewHandler(b, authSrv.PublicURL()))
+
+	// Verify 12 tools registered including search_files.
+	if got := len(registeredTools()); got != 12 {
+		t.Fatalf("expected 12 registered tools, got %d", got)
+	}
+
+	initRec := postRPC(t, mcpHandler, tok, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"init_workspace","arguments":{"target":"sandbox","title":"Caps test"}}}`)
+	var initResp struct {
+		Result callToolResult `json:"result"`
+	}
+	_ = json.Unmarshal(initRec.Body.Bytes(), &initResp)
+	var snap protocol.WorkspaceSnapshot
+	_ = json.Unmarshal([]byte(initResp.Result.Content[0].Text), &snap)
+
+	// 1. search_files executes cleanly.
+	sRec := postRPC(t, mcpHandler, tok, fmt.Sprintf(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"search_files","arguments":{"session_id":%q,"pattern":"hello"}}}`, snap.SessionID))
+	if sRec.Code != http.StatusOK || !strings.Contains(sRec.Body.String(), "match: hello") {
+		t.Fatalf("search_files failed: %d %s", sRec.Code, sRec.Body.String())
+	}
+
+	// 2. edit_file returns spilled Output to LLM while persisting unspilled UIOutput in ToolCallLog.
+	eRec := postRPC(t, mcpHandler, tok, fmt.Sprintf(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"edit_file","arguments":{"session_id":%q,"path":"a.go","old_text":"a","new_text":"b"}}}`, snap.SessionID))
+	if eRec.Code != http.StatusOK || !strings.Contains(eRec.Body.String(), "spilled-preview") || strings.Contains(eRec.Body.String(), "full-unspilled-diff-for-ui") {
+		t.Fatalf("unexpected edit_file MCP response: %d %s", eRec.Code, eRec.Body.String())
+	}
+	logs, err := st.ListToolCallsBySession(ctx, u.ID, snap.SessionID, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var editLog *protocol.ToolCallLog
+	for i := range logs {
+		if logs[i].ToolName == "edit_file" {
+			editLog = &logs[i]
+		}
+	}
+	if editLog == nil || editLog.Output != "full-unspilled-diff-for-ui" {
+		t.Fatalf("expected ToolCallLog to store unspilled UIOutput, got %+v", editLog)
+	}
+
+	// 3. check_events(wait_ms>0) publishes a running row while waiting.
+	sub, unsub := b.Events().Subscribe(u.ID)
+	defer unsub()
+	doneCh := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		doneCh <- postRPC(t, mcpHandler, tok, fmt.Sprintf(`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"check_events","arguments":{"session_id":%q,"wait_ms":400,"idle_ms":20}}}`, snap.SessionID))
+	}()
+
+	sawRunning := false
+	deadline := time.After(600 * time.Millisecond)
+	for !sawRunning {
+		select {
+		case ev := <-sub:
+			if ev.Type == "tool_call" {
+				if tc, ok := ev.Payload.(protocol.ToolCallLog); ok && tc.ToolName == "check_events" && tc.Running {
+					sawRunning = true
+				}
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for running tool_call SSE for check_events(wait_ms>0)")
+		}
+	}
+	ceRec := <-doneCh
+	var ceResp struct {
+		Result callToolResult `json:"result"`
+	}
+	if err := json.Unmarshal(ceRec.Body.Bytes(), &ceResp); err != nil || ceRec.Code != http.StatusOK || len(ceResp.Result.Content) == 0 || !strings.Contains(ceResp.Result.Content[0].Text, `"timed_out": true`) {
+		t.Fatalf("unexpected check_events long-poll response: %d %s", ceRec.Code, ceRec.Body.String())
 	}
 }

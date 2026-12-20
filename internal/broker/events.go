@@ -1,6 +1,7 @@
 package broker
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"sync"
@@ -20,6 +21,8 @@ const (
 type EventHub struct {
 	mu          sync.Mutex
 	queues      map[string][]protocol.SessionEvent // sessionID -> pending events
+	notify      map[string]chan struct{}           // sessionID -> broadcast channel closed & replaced on Enqueue
+	closed      map[string]struct{}                // sessionIDs cleared via Clear()
 	inFlight    map[string]int                     // sessionID -> active tool calls count
 	subscribers map[string]map[chan protocol.UIStreamEvent]struct{}
 	onIdleAlert func(userID, sessionID, title, body string)
@@ -36,6 +39,8 @@ func (h *EventHub) SetIdleAlertHandler(fn func(userID, sessionID, title, body st
 func NewEventHub() *EventHub {
 	return &EventHub{
 		queues:      make(map[string][]protocol.SessionEvent),
+		notify:      make(map[string]chan struct{}),
+		closed:      make(map[string]struct{}),
 		inFlight:    make(map[string]int),
 		subscribers: make(map[string]map[chan protocol.UIStreamEvent]struct{}),
 	}
@@ -124,11 +129,16 @@ func (h *EventHub) Enqueue(ev protocol.SessionEvent) protocol.SessionEvent {
 	}
 
 	h.mu.Lock()
+	delete(h.closed, ev.SessionID)
 	q := append(h.queues[ev.SessionID], ev)
 	if len(q) > maxQueuedEventsPerSession {
 		q = q[len(q)-maxQueuedEventsPerSession:]
 	}
 	h.queues[ev.SessionID] = q
+	if ch, ok := h.notify[ev.SessionID]; ok {
+		close(ch)
+		delete(h.notify, ev.SessionID)
+	}
 	idle := h.inFlight[ev.SessionID] == 0
 	pendingCount := len(q)
 	h.mu.Unlock()
@@ -190,10 +200,136 @@ func (h *EventHub) Peek(sessionID string) []protocol.SessionEvent {
 	return cp
 }
 
-// Clear removes any pending events for sessionID (e.g., when a session is closed).
+// WaitAndDrain waits up to wait for at least one event to arrive for sessionID, coalesces
+// bursty arrivals for idle, and drains the queue. It reports timedOut=true when wait > 0
+// elapsed with no events. If ctx is cancelled concurrently after draining, events are re-queued
+// at the front so client timeouts never drop events.
+func (h *EventHub) WaitAndDrain(ctx context.Context, sessionID string, wait, idle time.Duration) ([]protocol.SessionEvent, bool) {
+	if wait <= 0 {
+		return h.Drain(sessionID), false
+	}
+
+	deadline := time.Now().Add(wait)
+	var deadlineTimer *time.Timer
+	defer func() {
+		if deadlineTimer != nil {
+			deadlineTimer.Stop()
+		}
+	}()
+
+	for {
+		h.mu.Lock()
+		if _, isClosed := h.closed[sessionID]; isClosed {
+			h.mu.Unlock()
+			return nil, false
+		}
+		hasEvents := len(h.queues[sessionID]) > 0
+		if !hasEvents {
+			remaining := time.Until(deadline)
+			if remaining <= 0 {
+				h.mu.Unlock()
+				return nil, true
+			}
+			ch := h.notify[sessionID]
+			if ch == nil {
+				ch = make(chan struct{})
+				h.notify[sessionID] = ch
+			}
+			h.mu.Unlock()
+
+			if deadlineTimer == nil {
+				deadlineTimer = time.NewTimer(remaining)
+			}
+
+			select {
+			case <-ch:
+				// Loop to verify events are still present (a parallel piggyback call may have drained them).
+				continue
+			case <-deadlineTimer.C:
+				return h.drainOrRequeue(ctx, sessionID, true)
+			case <-ctx.Done():
+				return nil, false
+			}
+		}
+		h.mu.Unlock()
+
+		if idle > 0 {
+			coalesce := idle
+			if remaining := time.Until(deadline); remaining < coalesce {
+				coalesce = remaining
+			}
+			if coalesce > 0 {
+				t := time.NewTimer(coalesce)
+				select {
+				case <-t.C:
+				case <-ctx.Done():
+					t.Stop()
+					return nil, false
+				}
+			}
+		}
+
+		evs, timedOut := h.drainOrRequeue(ctx, sessionID, false)
+		if len(evs) > 0 || ctx.Err() != nil {
+			return evs, timedOut
+		}
+		// Queue was drained concurrently during the coalesce window; keep waiting until deadline.
+		if !time.Now().Before(deadline) {
+			return nil, true
+		}
+	}
+}
+
+func (h *EventHub) drainOrRequeue(ctx context.Context, sessionID string, timedOutIfEmpty bool) ([]protocol.SessionEvent, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if ctx.Err() != nil {
+		return nil, false
+	}
+	q := h.queues[sessionID]
+	if len(q) == 0 {
+		return nil, timedOutIfEmpty
+	}
+	delete(h.queues, sessionID)
+	return q, false
+}
+
+// Requeue prepends events back onto the front of sessionID's queue (used when a caller
+// discovers its context was canceled after WaitAndDrain already drained events).
+func (h *EventHub) Requeue(sessionID string, events []protocol.SessionEvent) {
+	if sessionID == "" || len(events) == 0 {
+		return
+	}
+	h.mu.Lock()
+	if _, isClosed := h.closed[sessionID]; !isClosed {
+		h.prependLocked(sessionID, events)
+	}
+	h.mu.Unlock()
+}
+
+func (h *EventHub) prependLocked(sessionID string, events []protocol.SessionEvent) {
+	if len(events) == 0 {
+		return
+	}
+	combined := make([]protocol.SessionEvent, 0, len(events)+len(h.queues[sessionID]))
+	combined = append(combined, events...)
+	combined = append(combined, h.queues[sessionID]...)
+	if len(combined) > maxQueuedEventsPerSession {
+		combined = combined[len(combined)-maxQueuedEventsPerSession:]
+	}
+	h.queues[sessionID] = combined
+}
+
+// Clear removes any pending events for sessionID (e.g., when a session is closed)
+// and wakes any active WaitAndDrain caller so it returns immediately.
 func (h *EventHub) Clear(sessionID string) {
 	h.mu.Lock()
+	h.closed[sessionID] = struct{}{}
 	delete(h.queues, sessionID)
+	if ch, ok := h.notify[sessionID]; ok {
+		close(ch)
+		delete(h.notify, sessionID)
+	}
 	delete(h.inFlight, sessionID)
 	h.mu.Unlock()
 }

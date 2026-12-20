@@ -4,7 +4,9 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"image"
@@ -27,6 +29,7 @@ import (
 	"github.com/docker/docker/client"
 	"github.com/docker/docker/pkg/stdcopy"
 
+	"github.com/Lenart12/tether-mcp/internal/agentcfg"
 	"github.com/Lenart12/tether-mcp/internal/fileops"
 	"github.com/Lenart12/tether-mcp/internal/media"
 	"github.com/Lenart12/tether-mcp/internal/protocol"
@@ -69,17 +72,23 @@ func (f *fakeRuntime) Remove(_ context.Context, cid string) error {
 	f.removed = append(f.removed, cid)
 	return nil
 }
-func (f *fakeRuntime) Snapshot(context.Context, string, string) (*protocol.WorkspaceSnapshot, error) {
+func (f *fakeRuntime) Snapshot(context.Context, string, string, string) (*protocol.WorkspaceSnapshot, error) {
 	return nil, nil
 }
 func (f *fakeRuntime) ViewFile(context.Context, string, string, protocol.ViewFileParams) (string, *protocol.Image, error) {
 	return "", nil, nil
 }
-func (f *fakeRuntime) CreateFile(context.Context, string, string, protocol.CreateFileParams) (string, error) {
+func (f *fakeRuntime) SearchFiles(context.Context, string, string, protocol.SearchFilesParams) (string, error) {
 	return "", nil
 }
-func (f *fakeRuntime) EditFile(context.Context, string, string, protocol.EditFileParams) (string, error) {
-	return "", nil
+func (f *fakeRuntime) CreateFile(context.Context, string, string, protocol.CreateFileParams) (protocol.ToolResponse, error) {
+	return protocol.ToolResponse{}, nil
+}
+func (f *fakeRuntime) EditFile(context.Context, string, string, protocol.EditFileParams) (protocol.ToolResponse, error) {
+	return protocol.ToolResponse{}, nil
+}
+func (f *fakeRuntime) RevertFile(context.Context, string, string, protocol.RevertFileParams) error {
+	return nil
 }
 func (f *fakeRuntime) RunCommand(context.Context, string, string, string, protocol.RunCommandParams) (string, error) {
 	return "", nil
@@ -181,7 +190,7 @@ func TestDockerSandboxIntegration(t *testing.T) {
 	t.Cleanup(func() { _ = mgr.Remove(context.Background(), res.ContainerID) })
 
 	// 1. Snapshot verifies read-only synced rules & skills
-	snap, err := mgr.Snapshot(ctx, res.ContainerID, res.Workspace)
+	snap, err := mgr.Snapshot(ctx, res.ContainerID, res.Workspace, res.WorkspaceName)
 	if err != nil {
 		t.Fatalf("snapshot: %v", err)
 	}
@@ -214,13 +223,13 @@ func TestDockerSandboxIntegration(t *testing.T) {
 		t.Fatalf("expected overwrite protection error")
 	}
 
-	editOut, err := mgr.EditFile(ctx, res.ContainerID, res.Workspace, protocol.EditFileParams{
+	editResp, err := mgr.EditFile(ctx, res.ContainerID, res.Workspace, protocol.EditFileParams{
 		Path:    "app/hello.txt",
 		OldText: "hello world",
 		NewText: "hello tether",
 	})
-	if err != nil || !strings.Contains(editOut, "+hello tether") {
-		t.Fatalf("edit_file failed: err=%v out=%s", err, editOut)
+	if err != nil || !strings.Contains(editResp.Output, "+hello tether") {
+		t.Fatalf("edit_file failed: err=%v out=%s", err, editResp.Output)
 	}
 
 	viewOut, _, err := mgr.ViewFile(ctx, res.ContainerID, res.Workspace, protocol.ViewFileParams{
@@ -522,6 +531,9 @@ type mockDockerServer struct {
 	cmds     [][]string
 	uploaded map[string][]byte
 	files    map[string][]byte
+	modes    map[string]os.FileMode
+	dirs     map[string]bool
+	failPut  map[string]bool
 	onExec   func(cmd []string, workdir string) (stdout, stderr string, exitCode int)
 }
 
@@ -532,6 +544,9 @@ func newMockDockerManager(t *testing.T, onExec func(cmd []string, workdir string
 		execs:    make(map[string]*mockDockerExec),
 		uploaded: make(map[string][]byte),
 		files:    make(map[string][]byte),
+		modes:    make(map[string]os.FileMode),
+		dirs:     make(map[string]bool),
+		failPut:  make(map[string]bool),
 		onExec:   onExec,
 	}
 
@@ -619,19 +634,72 @@ func newMockDockerManager(t *testing.T, onExec func(cmd []string, workdir string
 				"ExitCode": code,
 			})
 
+		case r.Method == http.MethodHead && strings.HasSuffix(r.URL.Path, "/archive"):
+			reqPath := r.URL.Query().Get("path")
+			mock.mu.Lock()
+			isDir := mock.dirs[reqPath]
+			data, ok := mock.files[reqPath]
+			mode := mock.modes[reqPath]
+			mock.mu.Unlock()
+			if !isDir && !ok {
+				http.Error(w, "not found", http.StatusNotFound)
+				return
+			}
+			var stat container.PathStat
+			if isDir {
+				stat = container.PathStat{
+					Name: filepath.Base(reqPath),
+					Mode: os.ModeDir | 0o755,
+				}
+			} else {
+				if mode == 0 {
+					mode = 0o644
+				}
+				stat = container.PathStat{
+					Name: filepath.Base(reqPath),
+					Size: int64(len(data)),
+					Mode: mode,
+				}
+			}
+			statJSON, _ := json.Marshal(stat)
+			w.Header().Set("X-Docker-Container-Path-Stat", base64.StdEncoding.EncodeToString(statJSON))
+			w.WriteHeader(http.StatusOK)
+
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/archive"):
 			reqPath := r.URL.Query().Get("path")
 			mock.mu.Lock()
+			isDir := mock.dirs[reqPath]
 			data, ok := mock.files[reqPath]
+			mode := mock.modes[reqPath]
 			mock.mu.Unlock()
+			if isDir {
+				statJSON, _ := json.Marshal(container.PathStat{
+					Name: filepath.Base(reqPath),
+					Mode: os.ModeDir | 0o755,
+				})
+				w.Header().Set("X-Docker-Container-Path-Stat", base64.StdEncoding.EncodeToString(statJSON))
+				w.Header().Set("Content-Type", "application/x-tar")
+				w.WriteHeader(http.StatusOK)
+				tw := tar.NewWriter(w)
+				_ = tw.WriteHeader(&tar.Header{
+					Name:     filepath.Base(reqPath) + "/",
+					Mode:     0o755,
+					Typeflag: tar.TypeDir,
+				})
+				_ = tw.Close()
+				return
+			}
 			if !ok {
 				http.Error(w, "not found", http.StatusNotFound)
 				return
 			}
+			if mode == 0 {
+				mode = 0o644
+			}
 			statJSON, _ := json.Marshal(container.PathStat{
 				Name: filepath.Base(reqPath),
 				Size: int64(len(data)),
-				Mode: 0o644,
+				Mode: mode,
 			})
 			w.Header().Set("X-Docker-Container-Path-Stat", base64.StdEncoding.EncodeToString(statJSON))
 			w.Header().Set("Content-Type", "application/x-tar")
@@ -639,7 +707,7 @@ func newMockDockerManager(t *testing.T, onExec func(cmd []string, workdir string
 			tw := tar.NewWriter(w)
 			_ = tw.WriteHeader(&tar.Header{
 				Name: filepath.Base(reqPath),
-				Mode: 0o644,
+				Mode: int64(mode.Perm()),
 				Size: int64(len(data)),
 			})
 			_, _ = tw.Write(data)
@@ -662,9 +730,21 @@ func newMockDockerManager(t *testing.T, onExec func(cmd []string, workdir string
 					http.Error(w, err.Error(), http.StatusInternalServerError)
 					return
 				}
+				fullPath := filepath.ToSlash(filepath.Join(destDir, hdr.Name))
 				mock.mu.Lock()
-				mock.uploaded[filepath.ToSlash(filepath.Join(destDir, hdr.Name))] = data
+				shouldFail := mock.failPut[fullPath]
+				if !shouldFail {
+					mock.uploaded[fullPath] = data
+					mock.files[fullPath] = data
+					if hdr.Mode != 0 {
+						mock.modes[fullPath] = os.FileMode(hdr.Mode).Perm()
+					}
+				}
 				mock.mu.Unlock()
+				if shouldFail {
+					http.Error(w, "injected write failure", http.StatusInternalServerError)
+					return
+				}
 			}
 			w.WriteHeader(http.StatusOK)
 
@@ -861,4 +941,615 @@ func TestViewFileImage(t *testing.T) {
 	if _, _, err := mgr.ViewFile(ctx, "cid-1", "/workspace", protocol.ViewFileParams{Path: "huge.png"}); err == nil || !strings.Contains(err.Error(), "2 MiB") || !strings.Contains(err.Error(), "run_command") {
 		t.Fatalf("expected >2 MiB resize error, got: %v", err)
 	}
+}
+
+func TestParseFrontmatterMultiline(t *testing.T) {
+	raw := `---
+name: topograf
+description: |
+  Project context for topograf
+  orienteering map generator.
+trigger: glob
+globs:
+  - "**/src/topograf/**"
+  - "~/src/topograf/**"
+---
+# Body
+`
+	meta := ParseFrontmatter(raw)
+	if meta["name"] != "topograf" {
+		t.Fatalf("name = %q, want topograf", meta["name"])
+	}
+	if meta["description"] != "Project context for topograf orienteering map generator." {
+		t.Fatalf("description = %q", meta["description"])
+	}
+	if meta["trigger"] != "glob" {
+		t.Fatalf("trigger = %q, want glob", meta["trigger"])
+	}
+	if meta["globs"] != "**/src/topograf/**, ~/src/topograf/**" {
+		t.Fatalf("globs = %q", meta["globs"])
+	}
+
+	folded := "---\nname: folded\ndescription: >\n  Line one\n  line two\n---\nbody\n"
+	fmeta := ParseFrontmatter(folded)
+	if fmeta["description"] != "Line one line two" {
+		t.Fatalf("folded description = %q", fmeta["description"])
+	}
+}
+
+func TestSelectSandboxRules(t *testing.T) {
+	t.Run("filters plugin rules by workspace name and trigger", func(t *testing.T) {
+		candidates := []agentcfg.RuleCandidate{
+			{
+				Path:       "/root/.gemini/config/plugins/projects/rules/topograf.md",
+				Content:    "---\ntrigger: glob\nglobs: \"**/src/topograf/**\"\n---\nTopograf rule.\n",
+				Precedence: 3,
+			},
+			{
+				Path:       "/root/.gemini/config/plugins/projects/rules/other.md",
+				Content:    "---\ntrigger: glob\nglobs: \"**/src/other-repo/**\"\n---\nOther repo rule.\n",
+				Precedence: 3,
+			},
+			{
+				Path:       "/root/.gemini/config/plugins/personal/rules/always.md",
+				Content:    "---\ntrigger: always_on\n---\nAlways on rule.\n",
+				Precedence: 3,
+			},
+			{
+				Path:       "/root/.gemini/config/plugins/personal/rules/model.md",
+				Content:    "---\ntrigger: model_decision\ndescription: Pick when needed\n---\nModel decision rule.\n",
+				Precedence: 3,
+			},
+			{
+				Path:       "/root/.gemini/config/plugins/personal/rules/manual.md",
+				Content:    "---\ntrigger: manual\n---\nManual rule.\n",
+				Precedence: 3,
+			},
+			{
+				Path:       "/workspace/AGENTS.md",
+				Content:    "Workspace AGENTS instructions.\n",
+				Precedence: 0,
+			},
+		}
+
+		docs := selectSandboxRules(candidates, "/workspace", "topograf")
+		if len(docs) != 3 {
+			t.Fatalf("expected 3 selected rules, got %d: %+v", len(docs), docs)
+		}
+		if docs[0].Path != "/workspace/AGENTS.md" {
+			t.Fatalf("expected precedence 0 AGENTS.md first, got %s", docs[0].Path)
+		}
+		if docs[1].Path != "/root/.gemini/config/plugins/projects/rules/topograf.md" {
+			t.Fatalf("expected matching topograf rule second, got %s", docs[1].Path)
+		}
+		if docs[2].Path != "/root/.gemini/config/plugins/personal/rules/always.md" {
+			t.Fatalf("expected always_on rule third, got %s", docs[2].Path)
+		}
+
+		// Without workspaceName, topograf glob should not match /workspace.
+		docsNoName := selectSandboxRules(candidates, "/workspace", "")
+		if len(docsNoName) != 2 {
+			t.Fatalf("expected 2 rules without workspaceName, got %d: %+v", len(docsNoName), docsNoName)
+		}
+	})
+
+	t.Run("enforces 24 KiB per-file truncation and 64 KiB total cap", func(t *testing.T) {
+		bigLine := strings.Repeat("a", 1000) + "\n"
+		bigRule := strings.Repeat(bigLine, 30) // ~30 KiB > 24 KiB
+
+		candidates := []agentcfg.RuleCandidate{
+			{Path: "/workspace/AGENTS.md", Content: bigRule, Precedence: 0},
+			{Path: "/workspace/rules/r1.md", Content: bigRule, Precedence: 1},
+			{Path: "/workspace/rules/r2.md", Content: bigRule, Precedence: 1},
+			{Path: "/workspace/rules/r3.md", Content: "small trailing rule\n", Precedence: 1},
+		}
+
+		docs := selectSandboxRules(candidates, "/workspace", "")
+		if len(docs) != 4 {
+			t.Fatalf("expected 4 docs (with stubs), got %d", len(docs))
+		}
+		for i := 0; i < 2; i++ {
+			if len(docs[i].Content) > agentcfg.MaxRuleFileBytes {
+				t.Fatalf("doc[%d] exceeded MaxRuleFileBytes: %d", i, len(docs[i].Content))
+			}
+			if !strings.Contains(docs[i].Content, "truncated") {
+				t.Fatalf("expected doc[%d] to include truncation notice", i)
+			}
+		}
+		if !strings.Contains(docs[2].Content, "Omitted due to init_workspace rules budget") {
+			t.Fatalf("expected doc[2] to be demoted to budget stub, got %q", docs[2].Content)
+		}
+		if !strings.Contains(docs[3].Content, "Omitted due to init_workspace rules budget") {
+			t.Fatalf("expected doc[3] to be demoted to budget stub, got %q", docs[3].Content)
+		}
+	})
+}
+
+func TestBuildSandboxBaseline(t *testing.T) {
+	sha := func(b []byte) string {
+		s := sha256.Sum256(b)
+		return hex.EncodeToString(s[:])
+	}
+
+	t.Run("text file edit", func(t *testing.T) {
+		orig := []byte("hello\n")
+		after := []byte("world\n")
+		bl := buildSandboxBaseline("/workspace/a.txt", true, orig, 0o755, after, false)
+		if bl.Skipped || !bl.Existed || string(bl.Content) != "hello\n" || bl.Mode != 0o755 || bl.AfterSHA256 != sha(after) {
+			t.Fatalf("unexpected text baseline: %+v", bl)
+		}
+	})
+
+	t.Run("newly created text file", func(t *testing.T) {
+		after := []byte("new content\n")
+		bl := buildSandboxBaseline("/workspace/new.txt", false, nil, 0, after, false)
+		if bl.Skipped || bl.Existed || len(bl.Content) != 0 || bl.AfterSHA256 != sha(after) {
+			t.Fatalf("unexpected created baseline: %+v", bl)
+		}
+	})
+
+	t.Run("deleted text file", func(t *testing.T) {
+		orig := []byte("goodbye\n")
+		bl := buildSandboxBaseline("/workspace/old.txt", true, orig, 0o600, nil, true)
+		if bl.Skipped || !bl.Existed || string(bl.Content) != "goodbye\n" || bl.Mode != 0o600 || bl.AfterSHA256 != "" {
+			t.Fatalf("unexpected deleted baseline: %+v", bl)
+		}
+	})
+
+	t.Run("binary file skipped", func(t *testing.T) {
+		orig := []byte{0x89, 0x50, 0x4e, 0x47, 0x00, 0x01}
+		bl := buildSandboxBaseline("/workspace/img.bin", true, orig, 0o644, []byte("x"), false)
+		if !bl.Skipped || len(bl.Content) != 0 {
+			t.Fatalf("expected binary baseline skipped, got %+v", bl)
+		}
+	})
+
+	t.Run("oversized > 512 KiB skipped", func(t *testing.T) {
+		orig := bytes.Repeat([]byte("x"), 512*1024+1)
+		bl := buildSandboxBaseline("/workspace/big.txt", true, orig, 0o644, []byte("small"), false)
+		if !bl.Skipped || len(bl.Content) != 0 {
+			t.Fatalf("expected oversized baseline skipped, got %+v", bl)
+		}
+	})
+}
+
+func TestViewFileDirectoryAndSearchFiles(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("ViewFile on directory invokes tether-extract listdir", func(t *testing.T) {
+		var gotCmd []string
+		mgr, mock := newMockDockerManager(t, func(cmd []string, _ string) (string, string, int) {
+			gotCmd = append([]string(nil), cmd...)
+			return "Directory: /workspace/sub (2 entries)\n  main.go (1.2 KiB)\n  pkg/\n", "", 0
+		})
+		mock.dirs["/workspace/sub"] = true
+
+		out, img, err := mgr.ViewFile(ctx, "cid-1", "/workspace", protocol.ViewFileParams{Path: "sub"})
+		if err != nil {
+			t.Fatalf("ViewFile dir: %v", err)
+		}
+		if img != nil {
+			t.Fatalf("expected nil image for dir")
+		}
+		wantCmd := []string{"tether-extract", "listdir", "--", "/workspace/sub"}
+		if !reflect.DeepEqual(gotCmd, wantCmd) {
+			t.Fatalf("cmd = %v, want %v", gotCmd, wantCmd)
+		}
+		if !strings.Contains(out, "main.go") || !strings.Contains(out, "pkg/") {
+			t.Fatalf("unexpected listdir output: %s", out)
+		}
+	})
+
+	t.Run("SearchFiles passes flags and spills large output", func(t *testing.T) {
+		var gotCmd []string
+		bigOut := strings.Repeat("/workspace/a.go:1: match line\n", 500)
+		mgr, mock := newMockDockerManager(t, func(cmd []string, _ string) (string, string, int) {
+			gotCmd = append([]string(nil), cmd...)
+			return bigOut, "", 0
+		})
+
+		out, err := mgr.SearchFiles(ctx, "cid-1", "/workspace", protocol.SearchFilesParams{
+			Path:       "src",
+			Pattern:    "foo.*bar",
+			Glob:       "*.go",
+			MaxResults: 50,
+		})
+		if err != nil {
+			t.Fatalf("SearchFiles: %v", err)
+		}
+		wantCmd := []string{"tether-extract", "search", "-root", "/workspace/src", "-pattern", "foo.*bar", "-glob", "*.go", "-max-results", "50"}
+		if !reflect.DeepEqual(gotCmd, wantCmd) {
+			t.Fatalf("cmd = %v, want %v", gotCmd, wantCmd)
+		}
+		if !strings.Contains(out, "TRUNCATED:") || !strings.Contains(out, SpillDir+"/search-") {
+			t.Fatalf("expected spilled search output, got: %s", out)
+		}
+		mock.mu.Lock()
+		uploadedCount := len(mock.uploaded)
+		mock.mu.Unlock()
+		if uploadedCount != 1 {
+			t.Fatalf("expected 1 spilled file, got %d", uploadedCount)
+		}
+	})
+
+	t.Run("SearchFiles returns stderr on non-zero exit", func(t *testing.T) {
+		mgr, _ := newMockDockerManager(t, func(_ []string, _ string) (string, string, int) {
+			return "", "invalid regex: missing closing )\n", 1
+		})
+		_, err := mgr.SearchFiles(ctx, "cid-1", "/workspace", protocol.SearchFilesParams{Pattern: "("})
+		if err == nil || !strings.Contains(err.Error(), "invalid regex") {
+			t.Fatalf("expected stderr error, got %v", err)
+		}
+	})
+}
+
+func TestCreateEditAndRevertFile(t *testing.T) {
+	ctx := context.Background()
+
+	// Stateful exec handler supporting test -f / ! -L, test ! -e / ! -L, rm, mv.
+	newStatefulManager := func(t *testing.T) (*Manager, *mockDockerServer) {
+		t.Helper()
+		var mock *mockDockerServer
+		mgr, m := newMockDockerManager(t, func(cmd []string, _ string) (string, string, int) {
+			mock.mu.Lock()
+			defer mock.mu.Unlock()
+			if len(cmd) >= 5 && cmd[0] == "sh" && cmd[1] == "-c" {
+				script := cmd[2]
+				switch {
+				case strings.Contains(script, `test -f "$1" && test ! -L "$1"`):
+					target := cmd[4]
+					if _, ok := mock.files[target]; ok && !mock.dirs[target] {
+						return "", "", 0
+					}
+					return "", "", 1
+				case strings.Contains(script, `test ! -e "$1" && test ! -L "$1"`):
+					target := cmd[4]
+					if _, ok := mock.files[target]; !ok && !mock.dirs[target] {
+						return "", "", 0
+					}
+					return "", "", 1
+				case strings.Contains(script, `mv -T -- "$2" "$3"`):
+					src, dst := cmd[5], cmd[6]
+					data, ok := mock.files[src]
+					if !ok {
+						return "", "no such file", 1
+					}
+					if mock.dirs[dst] {
+						return "", "cannot overwrite directory with non-directory", 1
+					}
+					mock.files[dst] = data
+					mock.modes[dst] = mock.modes[src]
+					delete(mock.files, src)
+					delete(mock.modes, src)
+					return "", "", 0
+				}
+			}
+			if len(cmd) >= 4 && cmd[0] == "rm" && cmd[1] == "-f" && cmd[2] == "--" {
+				delete(mock.files, cmd[3])
+				delete(mock.modes, cmd[3])
+				return "", "", 0
+			}
+			return "", "", 0
+		})
+		mock = m
+		return mgr, mock
+	}
+
+	t.Run("CreateFile captures baseline on new and overwrite", func(t *testing.T) {
+		mgr, mock := newStatefulManager(t)
+
+		resp, err := mgr.CreateFile(ctx, "cid-1", "/workspace", protocol.CreateFileParams{
+			Path:    "a.txt",
+			Content: "v1\n",
+		})
+		if err != nil {
+			t.Fatalf("CreateFile new: %v", err)
+		}
+		if len(resp.Baselines) != 1 || resp.Baselines[0].Existed || resp.Baselines[0].AfterSHA256 == "" {
+			t.Fatalf("unexpected new baseline: %+v", resp.Baselines)
+		}
+
+		// Overwrite refused when Overwrite=false
+		if _, err := mgr.CreateFile(ctx, "cid-1", "/workspace", protocol.CreateFileParams{
+			Path:    "a.txt",
+			Content: "v2\n",
+		}); err == nil {
+			t.Fatalf("expected overwrite error")
+		}
+
+		mock.modes["/workspace/a.txt"] = 0o755
+		resp2, err := mgr.CreateFile(ctx, "cid-1", "/workspace", protocol.CreateFileParams{
+			Path:      "a.txt",
+			Content:   "v2\n",
+			Overwrite: true,
+		})
+		if err != nil {
+			t.Fatalf("CreateFile overwrite: %v", err)
+		}
+		if len(resp2.Baselines) != 1 || !resp2.Baselines[0].Existed || string(resp2.Baselines[0].Content) != "v1\n" || resp2.Baselines[0].Mode != 0o755 {
+			t.Fatalf("unexpected overwrite baseline: %+v", resp2.Baselines)
+		}
+	})
+
+	t.Run("EditFile batch supports text edit, delete, and move_to with baselines", func(t *testing.T) {
+		mgr, mock := newStatefulManager(t)
+		mock.files["/workspace/edit.txt"] = []byte("hello world\n")
+		mock.files["/workspace/del.txt"] = []byte("to delete\n")
+		mock.files["/workspace/src.txt"] = []byte("movable\n")
+
+		resp, err := mgr.EditFile(ctx, "cid-1", "/workspace", protocol.EditFileParams{
+			Files: []protocol.EditFileParams{
+				{Path: "edit.txt", OldText: "world", NewText: "sandbox"},
+				{Path: "del.txt", Delete: true},
+				{Path: "src.txt", MoveTo: "sub/dst.txt"},
+			},
+		})
+		if err != nil {
+			t.Fatalf("EditFile batch: %v", err)
+		}
+		if !strings.Contains(resp.Output, "Updated /workspace/edit.txt") ||
+			!strings.Contains(resp.Output, "Deleted /workspace/del.txt") ||
+			!strings.Contains(resp.Output, "Moved /workspace/src.txt -> /workspace/sub/dst.txt") {
+			t.Fatalf("unexpected batch output:\n%s", resp.Output)
+		}
+		if resp.UIOutput == "" {
+			t.Fatalf("expected non-empty UIOutput")
+		}
+		// 1 edit + 1 delete + 2 move (src deleted + dst created) = 4 baselines
+		if len(resp.Baselines) != 4 {
+			t.Fatalf("expected 4 baselines, got %d: %+v", len(resp.Baselines), resp.Baselines)
+		}
+		if resp.Baselines[2].Path != "/workspace/src.txt" || !resp.Baselines[2].Existed || resp.Baselines[2].Skipped {
+			t.Fatalf("unexpected move src baseline: %+v", resp.Baselines[2])
+		}
+		if resp.Baselines[3].Path != "/workspace/sub/dst.txt" || resp.Baselines[3].Existed || resp.Baselines[3].Skipped || resp.Baselines[3].LinkedPath != "/workspace/src.txt" {
+			t.Fatalf("expected move dst baseline with LinkedPath=/workspace/src.txt, got %+v", resp.Baselines[3])
+		}
+		sawMvT := false
+		mock.mu.Lock()
+		for _, c := range mock.cmds {
+			if len(c) >= 3 && c[0] == "sh" && c[1] == "-c" && strings.Contains(c[2], `mv -T --`) {
+				sawMvT = true
+				break
+			}
+		}
+		mock.mu.Unlock()
+		if !sawMvT {
+			t.Fatalf("expected move_to to invoke mv -T --")
+		}
+		if string(mock.files["/workspace/edit.txt"]) != "hello sandbox\n" {
+			t.Fatalf("edit.txt not updated: %q", string(mock.files["/workspace/edit.txt"]))
+		}
+		if _, exists := mock.files["/workspace/del.txt"]; exists {
+			t.Fatalf("del.txt should be deleted")
+		}
+		if _, exists := mock.files["/workspace/src.txt"]; exists {
+			t.Fatalf("src.txt should have been moved")
+		}
+		if string(mock.files["/workspace/sub/dst.txt"]) != "movable\n" {
+			t.Fatalf("dst.txt missing or wrong content: %q", string(mock.files["/workspace/sub/dst.txt"]))
+		}
+	})
+
+	t.Run("EditFile move_to skips both baselines for binary file", func(t *testing.T) {
+		mgr, mock := newStatefulManager(t)
+		mock.files["/workspace/img.bin"] = []byte{0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02}
+
+		resp, err := mgr.EditFile(ctx, "cid-1", "/workspace", protocol.EditFileParams{
+			Path:   "img.bin",
+			MoveTo: "moved.bin",
+		})
+		if err != nil {
+			t.Fatalf("EditFile binary move_to: %v", err)
+		}
+		if len(resp.Baselines) != 2 {
+			t.Fatalf("expected 2 baselines, got %d: %+v", len(resp.Baselines), resp.Baselines)
+		}
+		srcBL, dstBL := resp.Baselines[0], resp.Baselines[1]
+		if !srcBL.Skipped || srcBL.LinkedPath != "" {
+			t.Fatalf("expected skipped src baseline with empty LinkedPath, got %+v", srcBL)
+		}
+		if !dstBL.Skipped || dstBL.LinkedPath != "" {
+			t.Fatalf("expected skipped dst baseline with empty LinkedPath, got %+v", dstBL)
+		}
+	})
+
+	t.Run("EditFile batch validation and mid-batch rollback", func(t *testing.T) {
+		mgr, mock := newStatefulManager(t)
+		mock.files["/workspace/a.txt"] = []byte("alpha\n")
+		mock.files["/workspace/b.txt"] = []byte("beta\n")
+
+		// Reject mixing Files with top-level Path
+		if _, err := mgr.EditFile(ctx, "cid-1", "/workspace", protocol.EditFileParams{
+			Path:  "a.txt",
+			Files: []protocol.EditFileParams{{Path: "b.txt", Delete: true}},
+		}); err == nil {
+			t.Fatalf("expected error mixing files with top-level path")
+		}
+
+		// Reject >20 items
+		tooMany := make([]protocol.EditFileParams, 21)
+		for i := range tooMany {
+			tooMany[i] = protocol.EditFileParams{Path: fmt.Sprintf("f%d.txt", i), Delete: true}
+		}
+		if _, err := mgr.EditFile(ctx, "cid-1", "/workspace", protocol.EditFileParams{Files: tooMany}); err == nil {
+			t.Fatalf("expected error for >20 files in batch")
+		}
+
+		// Reject duplicate resolved paths
+		if _, err := mgr.EditFile(ctx, "cid-1", "/workspace", protocol.EditFileParams{
+			Files: []protocol.EditFileParams{
+				{Path: "a.txt", OldText: "alpha", NewText: "ALPHA"},
+				{Path: "./a.txt", Delete: true},
+			},
+		}); err == nil {
+			t.Fatalf("expected duplicate path error")
+		}
+
+		// Reject combining delete and move_to
+		if _, err := mgr.EditFile(ctx, "cid-1", "/workspace", protocol.EditFileParams{
+			Path: "a.txt", Delete: true, MoveTo: "c.txt",
+		}); err == nil {
+			t.Fatalf("expected mutual exclusivity error")
+		}
+
+		// Mid-batch write failure rolls back earlier mutations
+		mock.failPut["/workspace/b.txt"] = true
+		_, err := mgr.EditFile(ctx, "cid-1", "/workspace", protocol.EditFileParams{
+			Files: []protocol.EditFileParams{
+				{Path: "a.txt", OldText: "alpha", NewText: "CHANGED"},
+				{Path: "b.txt", OldText: "beta", NewText: "BETA"},
+			},
+		})
+		if err == nil {
+			t.Fatalf("expected mid-batch write error")
+		}
+		if string(mock.files["/workspace/a.txt"]) != "alpha\n" {
+			t.Fatalf("expected a.txt rolled back to alpha, got %q", string(mock.files["/workspace/a.txt"]))
+		}
+
+		// Rollback failure is surfaced in the returned error
+		mock.failPut["/workspace/a.txt"] = true
+		mock.failPut["/workspace/b.txt"] = true
+		_, err = mgr.EditFile(ctx, "cid-1", "/workspace", protocol.EditFileParams{
+			Files: []protocol.EditFileParams{
+				{Path: "a.txt", Delete: true},
+				{Path: "b.txt", OldText: "beta", NewText: "BETA"},
+			},
+		})
+		if err == nil {
+			t.Fatalf("expected batch failure with rollback error")
+		}
+		if !strings.Contains(err.Error(), "files[1]:") || !strings.Contains(err.Error(), "rollback failed for /workspace/a.txt") {
+			t.Fatalf("expected rollback failure details in error, got: %v", err)
+		}
+	})
+
+	t.Run("RevertFile restores, deletes, and enforces conflict check", func(t *testing.T) {
+		mgr, mock := newStatefulManager(t)
+		mock.files["/workspace/doc.txt"] = []byte("edited\n")
+		editedSum := sha256.Sum256([]byte("edited\n"))
+		editedSHA := hex.EncodeToString(editedSum[:])
+
+		// Conflict when current file changed
+		err := mgr.RevertFile(ctx, "cid-1", "/workspace", protocol.RevertFileParams{
+			Path:           "doc.txt",
+			Existed:        true,
+			Content:        []byte("orig\n"),
+			Mode:           0o644,
+			ExpectedSHA256: "0000000000000000000000000000000000000000000000000000000000000000",
+		})
+		if err == nil || !strings.HasPrefix(err.Error(), "conflict:") {
+			t.Fatalf("expected conflict error, got %v", err)
+		}
+
+		// Matching SHA restores content & mode
+		err = mgr.RevertFile(ctx, "cid-1", "/workspace", protocol.RevertFileParams{
+			Path:           "doc.txt",
+			Existed:        true,
+			Content:        []byte("orig\n"),
+			Mode:           0o600,
+			ExpectedSHA256: editedSHA,
+		})
+		if err != nil {
+			t.Fatalf("RevertFile restore: %v", err)
+		}
+		if string(mock.files["/workspace/doc.txt"]) != "orig\n" || mock.modes["/workspace/doc.txt"] != 0o600 {
+			t.Fatalf("unexpected restored file: content=%q mode=%o", string(mock.files["/workspace/doc.txt"]), mock.modes["/workspace/doc.txt"])
+		}
+
+		// Force bypasses conflict and deletes newly created file
+		mock.files["/workspace/created.txt"] = []byte("modified by user\n")
+		err = mgr.RevertFile(ctx, "cid-1", "/workspace", protocol.RevertFileParams{
+			Path:           "created.txt",
+			Existed:        false,
+			ExpectedSHA256: "stale-sha",
+			Force:          true,
+		})
+		if err != nil {
+			t.Fatalf("RevertFile force delete: %v", err)
+		}
+		if _, exists := mock.files["/workspace/created.txt"]; exists {
+			t.Fatalf("expected created.txt to be deleted")
+		}
+
+		// Directory revert is rejected
+		mock.dirs["/workspace/adir"] = true
+		if err := mgr.RevertFile(ctx, "cid-1", "/workspace", protocol.RevertFileParams{
+			Path:    "adir",
+			Existed: true,
+			Force:   true,
+		}); err == nil {
+			t.Fatalf("expected error reverting directory")
+		}
+	})
+}
+
+func TestNulDelimitedDiscovery(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("discoverSkills and ReadSkill use -print0 and handle newlines safely", func(t *testing.T) {
+		nlSkillPath := "/workspace/.agents/skills/weird\ndir/SKILL.md"
+		normalSkillPath := "/workspace/.agents/skills/alpha/SKILL.md"
+		var seenCmds [][]string
+		mgr, mock := newMockDockerManager(t, func(cmd []string, workdir string) (string, string, int) {
+			seenCmds = append(seenCmds, append([]string(nil), cmd...))
+			if len(cmd) >= 3 && cmd[0] == "sh" && cmd[1] == "-c" {
+				if strings.Contains(cmd[2], "-name SKILL.md -print0") {
+					return nlSkillPath + "\x00" + normalSkillPath + "\x00\x00", "", 0
+				}
+				if strings.Contains(cmd[2], "find -L . -maxdepth 16 -type f -print0") {
+					return "./SKILL.md\x00./sub/line1\nline2.txt\x00./notes.txt\x00", "", 0
+				}
+			}
+			return "", "", 0
+		})
+		mock.files[nlSkillPath] = []byte("---\nname: weird-skill\ndescription: Has newline dir\n---\n# Weird\n")
+		mock.files[normalSkillPath] = []byte("---\nname: alpha\ndescription: Alpha skill\n---\n# Alpha\n")
+
+		skills, err := mgr.discoverSkills(ctx, "cid-1", "/workspace")
+		if err != nil {
+			t.Fatalf("discoverSkills: %v", err)
+		}
+		if len(skills) != 2 || skills[0].Name != "alpha" || skills[1].Name != "weird-skill" || skills[1].Path != nlSkillPath {
+			t.Fatalf("unexpected discovered skills: %+v", skills)
+		}
+
+		out, err := mgr.ReadSkill(ctx, "cid-1", "/workspace", "alpha")
+		if err != nil {
+			t.Fatalf("ReadSkill: %v", err)
+		}
+		if !strings.Contains(out, "notes.txt") || !strings.Contains(out, "sub/line1\nline2.txt") {
+			t.Fatalf("unexpected ReadSkill siblings output:\n%s", out)
+		}
+	})
+
+	t.Run("discoverRules parses NUL-delimited records without newline injection", func(t *testing.T) {
+		nlRulePath := "/workspace/rules/evil\n0\tinjected.md"
+		aRulePath := "/workspace/rules/a.md"
+		bRulePath := "/workspace/rules/b.md"
+		mgr, mock := newMockDockerManager(t, func(cmd []string, _ string) (string, string, int) {
+			if len(cmd) >= 3 && cmd[0] == "sh" && cmd[1] == "-c" && strings.Contains(cmd[2], `\0`) {
+				return "1\t" + bRulePath + "\x001\t" + nlRulePath + "\x001\t" + aRulePath + "\x00", "", 0
+			}
+			return "", "", 0
+		})
+		mock.files[aRulePath] = []byte("Rule A\n")
+		mock.files[bRulePath] = []byte("Rule B\n")
+		mock.files[nlRulePath] = []byte("Rule NL\n")
+		mock.files["injected.md"] = []byte("SECRET\n")
+
+		docs := mgr.discoverRules(ctx, "cid-1", "/workspace", "")
+		if len(docs) != 3 {
+			t.Fatalf("expected 3 rules, got %d: %+v", len(docs), docs)
+		}
+		if docs[0].Path != aRulePath || docs[1].Path != bRulePath || docs[2].Path != nlRulePath {
+			t.Fatalf("expected sorted rule paths without injection, got: %+v", docs)
+		}
+		for _, d := range docs {
+			if strings.Contains(d.Content, "SECRET") {
+				t.Fatalf("injected path was read: %+v", d)
+			}
+		}
+	})
 }

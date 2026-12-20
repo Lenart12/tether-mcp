@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -23,6 +24,9 @@ import (
 	"github.com/Lenart12/tether-mcp/internal/store"
 	"github.com/Lenart12/tether-mcp/internal/version"
 )
+
+// ErrFileConflict is returned when reverting a file that was modified since the agent's last write.
+var ErrFileConflict = errors.New("file has changed since the agent last edited it")
 
 // TargetUnavailableError is returned when init_workspace is called with an unknown or offline target.
 // It always carries the live target list so the caller can recover in one turn.
@@ -174,9 +178,12 @@ func (b *Broker) HandleTaskEvent(ev sandbox.TaskEvent) {
 // HandleSessionReaped notifies UI streams when the idle reaper removes a sandbox session.
 func (b *Broker) HandleSessionReaped(sess protocol.SessionInfo) {
 	b.cancelSessionApprovals(sess.UserID, sess.ID)
-	// A sleeping session keeps its queued events (notes, handoff responses) for when it wakes.
+	// A sleeping session keeps its queued events (notes, handoff responses) and baselines for when it wakes.
 	if sess.State != "sleeping" {
 		b.events.Clear(sess.ID)
+		if b.store != nil {
+			_ = b.store.DeleteFileBaselinesBySession(context.Background(), sess.ID)
+		}
 	}
 	b.events.Publish(sess.UserID, protocol.UIStreamEvent{
 		Type:      "session_updated",
@@ -301,6 +308,11 @@ func (b *Broker) InitWorkspace(ctx context.Context, user *store.User, target, wo
 	b.publishHandoff(user.ID, *hof)
 
 	snap.Handoff = &protocol.HandoffBrief{ID: hof.ID, Title: hof.Title, Summary: hof.Summary, Instructions: hof.Instructions}
+	if !hof.ExpectResponse {
+		if steps := b.latestSessionPlan(ctx, user.ID, parent.ID); len(steps) > 0 {
+			snap.Handoff.Steps = steps
+		}
+	}
 	if hof.ExpectResponse {
 		snap.Handoff.Respond = fmt.Sprintf("When finished, call create_file(session_id=%q, path=%q, content=<your result in Markdown>). "+
 			"That delivers your result to the parent session and ends this session; the file is not written to the workspace.",
@@ -369,7 +381,7 @@ func (b *Broker) allocateSession(ctx context.Context, user *store.User, target, 
 				SessionID:           sessionID,
 				UserID:              user.ID,
 				Workspace:           strings.TrimSpace(workspace),
-				DefaultConfigHostID: user.DefaultConfigHostID,
+				DefaultConfigHostID: b.approvedDefaultConfigHostID(ctx, user.ID, user.DefaultConfigHostID),
 			})
 			if err != nil {
 				slog.Error("failed to spawn sandbox", "session_id", sessionID, "user_id", user.ID, "workspace", workspace, "err", err)
@@ -408,7 +420,7 @@ func (b *Broker) allocateSession(ctx context.Context, user *store.User, target, 
 			Timestamp: now,
 		})
 
-		snap, err := b.sandbox.Snapshot(ctx, spawned.ContainerID, spawned.Workspace)
+		snap, err := b.sandbox.Snapshot(ctx, spawned.ContainerID, spawned.Workspace, spawned.WorkspaceName)
 		if err != nil {
 			snap = &protocol.WorkspaceSnapshot{Workspace: spawned.Workspace}
 		}
@@ -591,7 +603,7 @@ func (b *Broker) wakeSession(ctx context.Context, userID, sessionID string) (*pr
 			SessionID:           sess.ID,
 			UserID:              userID,
 			Workspace:           sess.WorkspaceName,
-			DefaultConfigHostID: user.DefaultConfigHostID,
+			DefaultConfigHostID: b.approvedDefaultConfigHostID(ctx, userID, user.DefaultConfigHostID),
 		})
 		if err != nil {
 			slog.Error("failed to wake sandbox", "session_id", sess.ID, "user_id", userID, "workspace", sess.WorkspaceName, "err", err)
@@ -690,6 +702,24 @@ func (b *Broker) ViewFile(ctx context.Context, userID string, p protocol.ViewFil
 	}
 }
 
+func (b *Broker) SearchFiles(ctx context.Context, userID string, p protocol.SearchFilesParams) (string, error) {
+	sess, err := b.requireActiveSession(ctx, userID, p.SessionID)
+	if err != nil {
+		return "", err
+	}
+	switch sess.TargetKind {
+	case protocol.TargetSandbox:
+		return b.sandbox.SearchFiles(ctx, sess.ContainerID, sess.Workspace, p)
+	case protocol.TargetHost:
+		if err := b.requireHostMinVersion(sess.Target, "0.3.0", "search_files"); err != nil {
+			return "", err
+		}
+		return b.callHostTool(ctx, sess.Target, sess.ID, sess.Workspace, "search_files", p)
+	default:
+		return "", fmt.Errorf("unsupported target kind %q", sess.TargetKind)
+	}
+}
+
 func (b *Broker) CreateFile(ctx context.Context, userID string, p protocol.CreateFileParams) (string, error) {
 	sess, err := b.requireActiveSession(ctx, userID, p.SessionID)
 	if err != nil {
@@ -700,33 +730,131 @@ func (b *Broker) CreateFile(ctx context.Context, userID string, p protocol.Creat
 			return b.deliverHandoffResponse(ctx, userID, sess, hof, p.Content)
 		}
 	}
+	var resp protocol.ToolResponse
 	switch sess.TargetKind {
 	case protocol.TargetSandbox:
-		return b.sandbox.CreateFile(ctx, sess.ContainerID, sess.Workspace, p)
+		resp, err = b.sandbox.CreateFile(ctx, sess.ContainerID, sess.Workspace, p)
 	case protocol.TargetHost:
-		return b.callHostTool(ctx, sess.Target, sess.ID, sess.Workspace, "create_file", p)
+		resp, err = b.callHostToolResponse(ctx, sess.Target, sess.ID, sess.Workspace, "create_file", p)
 	default:
 		return "", fmt.Errorf("unsupported target kind %q", sess.TargetKind)
 	}
-}
-
-func (b *Broker) EditFile(ctx context.Context, userID string, p protocol.EditFileParams) (string, error) {
-	sess, err := b.requireActiveSession(ctx, userID, p.SessionID)
 	if err != nil {
 		return "", err
 	}
+	b.recordFileBaselines(ctx, userID, sess, resp.Baselines)
+	return resp.Output, nil
+}
+
+func (b *Broker) EditFile(ctx context.Context, userID string, p protocol.EditFileParams) (string, error) {
+	out, _, err := b.EditFileDetailed(ctx, userID, p)
+	return out, err
+}
+
+// EditFileDetailed executes edit_file and returns both the LLM-facing output (spilled at 10 KiB)
+// and an optional unspilled UI diff output (up to 64 KiB) for ToolCallLog storage.
+func (b *Broker) EditFileDetailed(ctx context.Context, userID string, p protocol.EditFileParams) (string, string, error) {
+	sess, err := b.requireActiveSession(ctx, userID, p.SessionID)
+	if err != nil {
+		return "", "", err
+	}
+	var resp protocol.ToolResponse
 	switch sess.TargetKind {
 	case protocol.TargetSandbox:
-		return b.sandbox.EditFile(ctx, sess.ContainerID, sess.Workspace, p)
+		resp, err = b.sandbox.EditFile(ctx, sess.ContainerID, sess.Workspace, p)
 	case protocol.TargetHost:
-		if len(p.Edits) > 0 {
+		if len(p.Files) > 0 || p.Delete || strings.TrimSpace(p.MoveTo) != "" {
+			if err := b.requireHostMinVersion(sess.Target, "0.3.0", "edit_file batch/delete/move"); err != nil {
+				return "", "", err
+			}
+		} else if len(p.Edits) > 0 {
 			if err := b.requireHostMinVersion(sess.Target, "0.2.0", "edit_file edits"); err != nil {
-				return "", err
+				return "", "", err
 			}
 		}
-		return b.callHostTool(ctx, sess.Target, sess.ID, sess.Workspace, "edit_file", p)
+		resp, err = b.callHostToolResponse(ctx, sess.Target, sess.ID, sess.Workspace, "edit_file", p)
 	default:
-		return "", fmt.Errorf("unsupported target kind %q", sess.TargetKind)
+		return "", "", fmt.Errorf("unsupported target kind %q", sess.TargetKind)
+	}
+	if err != nil {
+		return "", "", err
+	}
+	b.recordFileBaselines(ctx, userID, sess, resp.Baselines)
+	return resp.Output, resp.UIOutput, nil
+}
+
+func (b *Broker) approvedDefaultConfigHostID(ctx context.Context, userID, hostID string) string {
+	hostID = strings.TrimSpace(hostID)
+	if hostID == "" || b.store == nil {
+		return ""
+	}
+	h, err := b.store.GetHostByID(ctx, hostID)
+	if err != nil || h.UserID != userID || h.Status != "approved" {
+		return ""
+	}
+	return hostID
+}
+
+func normalizeBaselinePath(workspace, rawPath string) string {
+	p := strings.TrimSpace(rawPath)
+	if p == "" {
+		return ""
+	}
+	ws := strings.TrimSpace(workspace)
+	pSlash := strings.ReplaceAll(p, "\\", "/")
+	wsSlash := strings.TrimRight(strings.ReplaceAll(ws, "\\", "/"), "/")
+	if wsSlash != "" && strings.HasPrefix(pSlash, wsSlash+"/") {
+		pSlash = strings.TrimPrefix(pSlash, wsSlash+"/")
+	}
+	cleaned := path.Clean(pSlash)
+	cleaned = strings.TrimPrefix(cleaned, "./")
+	if cleaned == "." {
+		return ""
+	}
+	return cleaned
+}
+
+func (b *Broker) recordFileBaselines(ctx context.Context, userID string, sess *protocol.SessionInfo, baselines []protocol.FileChangeBaseline) {
+	if b.store == nil || sess == nil || len(baselines) == 0 {
+		return
+	}
+	now := time.Now().UTC()
+	for _, bl := range baselines {
+		normPath := normalizeBaselinePath(sess.Workspace, bl.Path)
+		if normPath == "" {
+			continue
+		}
+		skipped := bl.Skipped || len(bl.Content) > store.MaxBaselineBytes
+		var content []byte
+		if !skipped {
+			content = bl.Content
+		}
+		rec := store.FileBaseline{
+			SessionID:       sess.ID,
+			Path:            normPath,
+			UserID:          userID,
+			Existed:         bl.Existed,
+			Content:         content,
+			Mode:            bl.Mode,
+			LastAfterSHA256: bl.AfterSHA256,
+			Skipped:         skipped,
+			LinkedPath:      normalizeBaselinePath(sess.Workspace, bl.LinkedPath),
+			CreatedAt:       now,
+		}
+		meta, storedSkipped, err := b.store.UpsertFileBaseline(context.WithoutCancel(ctx), rec)
+		if err != nil {
+			slog.Warn("persist file baseline", "session_id", sess.ID, "path", normPath, "err", err)
+			continue
+		}
+		if storedSkipped {
+			continue
+		}
+		b.events.Publish(userID, protocol.UIStreamEvent{
+			Type:      "baseline_updated",
+			SessionID: sess.ID,
+			Payload:   meta,
+			Timestamp: now,
+		})
 	}
 }
 
@@ -908,33 +1036,95 @@ func (b *Broker) ManageTask(ctx context.Context, userID string, p protocol.Manag
 	}
 }
 
-// CheckEvents drains and returns all queued async events for sessionID.
+// CheckEvents drains and returns queued async events for sessionID, optionally long-polling up to wait_ms.
 func (b *Broker) CheckEvents(ctx context.Context, userID string, p protocol.CheckEventsParams) (string, error) {
 	sess, err := b.requireActiveSession(ctx, userID, p.SessionID)
 	if err != nil {
 		return "", err
 	}
-	events := b.events.Drain(sess.ID)
+	wait, idle := protocol.ClampEventWait(p.WaitMs, p.IdleMs)
+	start := time.Now()
+	events, timedOut := b.events.WaitAndDrain(ctx, sess.ID, wait, idle)
+	if ctx.Err() != nil {
+		if len(events) > 0 {
+			b.events.Requeue(sess.ID, events)
+		}
+		return "", ctx.Err()
+	}
 	if events == nil {
 		events = []protocol.SessionEvent{}
 	}
-	out, _ := json.MarshalIndent(map[string]any{
+	payload := map[string]any{
 		"session_id": sess.ID,
 		"count":      len(events),
 		"events":     events,
-	}, "", "  ")
+	}
+	if wait > 0 {
+		payload["waited_ms"] = time.Since(start).Milliseconds()
+		payload["timed_out"] = timedOut
+	}
+	out, _ := json.MarshalIndent(payload, "", "  ")
 	return string(out), nil
 }
 
-// NotifyUser publishes an explicit agent->UI checkpoint, summary, or attention alert.
+func validatePlanSteps(raw []protocol.PlanStep) ([]protocol.PlanStep, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	if len(raw) > protocol.MaxPlanSteps {
+		return nil, fmt.Errorf("steps accepts at most %d items, got %d", protocol.MaxPlanSteps, len(raw))
+	}
+	out := make([]protocol.PlanStep, 0, len(raw))
+	for i, s := range raw {
+		title := strings.TrimSpace(s.Title)
+		if title == "" {
+			return nil, fmt.Errorf("steps[%d].title must not be empty", i)
+		}
+		status := strings.ToLower(strings.TrimSpace(s.Status))
+		switch status {
+		case "pending", "in_progress", "done", "skipped":
+		default:
+			return nil, fmt.Errorf("steps[%d].status %q is invalid (use pending, in_progress, done, or skipped)", i, s.Status)
+		}
+		out = append(out, protocol.PlanStep{Title: title, Status: status})
+	}
+	return out, nil
+}
+
+func (b *Broker) latestSessionPlan(ctx context.Context, userID, sessionID string) []protocol.PlanStep {
+	if b.store == nil || userID == "" || sessionID == "" {
+		return nil
+	}
+	recent, err := b.store.ListRecentToolCallsByName(ctx, userID, sessionID, "notify_user", 20)
+	if err != nil {
+		return nil
+	}
+	for _, tc := range recent {
+		var args struct {
+			Steps []protocol.PlanStep `json:"steps"`
+		}
+		if err := json.Unmarshal([]byte(tc.Arguments), &args); err == nil && len(args.Steps) > 0 {
+			if valid, vErr := validatePlanSteps(args.Steps); vErr == nil && len(valid) > 0 {
+				return valid
+			}
+		}
+	}
+	return nil
+}
+
+// NotifyUser publishes an explicit agent->UI checkpoint, summary, plan update, or attention alert.
 func (b *Broker) NotifyUser(ctx context.Context, userID string, p protocol.NotifyUserParams) (*protocol.UserNotification, error) {
 	sess, err := b.requireActiveSession(ctx, userID, p.SessionID)
 	if err != nil {
 		return nil, err
 	}
 	msg := strings.TrimSpace(p.Message)
-	if msg == "" {
-		return nil, errors.New("message is required for notify_user")
+	steps, err := validatePlanSteps(p.Steps)
+	if err != nil {
+		return nil, err
+	}
+	if msg == "" && len(steps) == 0 {
+		return nil, errors.New("message or steps is required for notify_user")
 	}
 	level := strings.ToLower(strings.TrimSpace(p.Level))
 	switch level {
@@ -947,6 +1137,9 @@ func (b *Broker) NotifyUser(ctx context.Context, userID string, p protocol.Notif
 		}
 	default:
 		return nil, fmt.Errorf("invalid level %q (use info, done, or attention)", p.Level)
+	}
+	if msg == "" && (p.BlockedOnUser || level != "info") {
+		return nil, errors.New("message is required when blocked_on_user is true or level is not 'info'")
 	}
 	var paths []string
 	for _, raw := range p.PathsToReview {
@@ -962,6 +1155,7 @@ func (b *Broker) NotifyUser(ctx context.Context, userID string, p protocol.Notif
 		Level:         level,
 		PathsToReview: paths,
 		BlockedOnUser: p.BlockedOnUser,
+		Steps:         steps,
 		CreatedAt:     time.Now().UTC(),
 	}
 	b.events.Publish(userID, protocol.UIStreamEvent{
@@ -975,7 +1169,11 @@ func (b *Broker) NotifyUser(ctx context.Context, userID string, p protocol.Notif
 		if level == "attention" || p.BlockedOnUser {
 			title = "Gemini needs your input"
 		}
-		b.hosts.PushDesktopNotify(userID, protocol.DesktopNotifyPayload{SessionID: sess.ID, Title: title, Body: msg, Level: level})
+		body := msg
+		if body == "" {
+			body = "Plan updated"
+		}
+		b.hosts.PushDesktopNotify(userID, protocol.DesktopNotifyPayload{SessionID: sess.ID, Title: title, Body: body, Level: level})
 	}
 	return &notif, nil
 }

@@ -86,11 +86,36 @@ type Image struct {
 	Size     int64  `json:"size,omitempty"`
 }
 
+// FileChangeBaseline carries internal pre-write baseline and post-write hash metadata
+// returned by host/sandbox file mutations so the broker can persist pre-session baselines.
+// It is stripped before returning responses to MCP clients.
+type FileChangeBaseline struct {
+	Path        string `json:"path"`
+	Existed     bool   `json:"existed"`
+	Content     []byte `json:"content,omitempty"`
+	Mode        uint32 `json:"mode,omitempty"`
+	AfterSHA256 string `json:"after_sha256,omitempty"`
+	Skipped     bool   `json:"skipped,omitempty"`
+	LinkedPath  string `json:"linked_path,omitempty"`
+}
+
+// RevertFileParams are internal inputs for the host/sandbox revert_file operation (UI-only).
+type RevertFileParams struct {
+	Path           string `json:"path"`
+	Existed        bool   `json:"existed"`
+	Content        []byte `json:"content,omitempty"`
+	Mode           uint32 `json:"mode,omitempty"`
+	ExpectedSHA256 string `json:"expected_sha256,omitempty"`
+	Force          bool   `json:"force,omitempty"`
+}
+
 // ToolResponse carries the result of a ToolRequest back to the Broker.
 type ToolResponse struct {
-	Output string `json:"output,omitempty"`
-	Image  *Image `json:"image,omitempty"`
-	Error  string `json:"error,omitempty"`
+	Output    string               `json:"output,omitempty"`
+	UIOutput  string               `json:"ui_output,omitempty"`
+	Image     *Image               `json:"image,omitempty"`
+	Baselines []FileChangeBaseline `json:"baselines,omitempty"`
+	Error     string               `json:"error,omitempty"`
 }
 
 // HostTaskEvent forwards background task updates/exits from tether-host to the Broker.

@@ -53,12 +53,13 @@ func sessionGuide(kind protocol.TargetKind) []string {
 	g := []string{
 		"Pass this session_id on every tool call. It and other IDs (task, handoff) are internal: never show them in chat. Refer to the session by its title and describe what you do in plain language, not by tool name.",
 		"Follow the returned rules. When a task matches an entry in skills, load it with read_skill before acting.",
-		"Read files with view_file (use start_line/end_line on large files, files=[...] to read several at once) before editing. Make changes with create_file and edit_file so the user sees reviewable diffs in Tether.",
-		"Use run_command for shell commands (long-running ones auto-background as a task) and manage_task for background processes.",
+		"Search code with search_files (pattern/glob) and list folders or read files with view_file (pass a folder path to list it, start_line/end_line on large files, files=[...] for up to 20 files at once) before editing.",
+		"Make changes with create_file and edit_file so the user sees reviewable diffs in Tether. Batch multi-file changes with edit_file(files=[...]), and remove or rename single files with edit_file(path=..., delete=true) or edit_file(path=..., move_to=...).",
+		"Use run_command for shell commands (long-running ones auto-background as a task) and manage_task for background processes. For timers or watchers, start a background task (e.g. `sleep 900; echo 'ready'` or `until curl -sf ...; do sleep 30; done`) — it keeps the workspace alive, shows in Tether's Tasks bar, and notifies you on exit.",
 		"Inline output over 10 KiB is cut and the full text is saved under /tmp/tether-spill/; read slices of it with view_file. Background tasks keep the last 256 KiB per stream.",
-		"Gemini limits tool calls per reply: batch related shell commands into one run_command, read several files with view_file(files=[...]), and make several changes to one file with edit_file(edits=[...]).",
-		"User notes and background task exits are appended to your next tool response under Queued Session Events. You can't be woken while idle, so when the user says there are updates, call check_events.",
-		"Call notify_user at milestones, before finishing, and with blocked_on_user=true when you need the user's input.",
+		"Gemini limits tool calls per reply: batch related shell commands into one run_command, read several files with view_file(files=[...]), and batch edits with edit_file(edits=[...]) or edit_file(files=[...]).",
+		"Waiting on work: for one background task, use manage_task(action=\"poll\", wait_ms=30000). For multiple tasks, subtasks, or an in-turn user reply after notify_user(blocked_on_user=true), use check_events(wait_ms=40000). After 2 empty waits (~80s), end the reply with notify_user so Tether alerts the user when updates arrive.",
+		"Call notify_user at milestones, before finishing, and with blocked_on_user=true when you need input. For multi-step work, pass steps=[{title, status}] once with your opening plan and refresh the full list at milestones (omit message only for silent status updates).",
 		"When the chat gets long, call create_handoff to continue in a new chat; for a self-contained parallel subtask use create_handoff(expect_response=true) and keep working, its result arrives as a handoff_response event. Then tell the user to click Copy prompt on the handoff card in Tether and paste it into a new chat (don't paste the prompt or handoff ID yourself).",
 		"Avoid raw URLs with a scheme (https://...) in tool arguments; the client may block them.",
 	}
@@ -137,6 +138,19 @@ func BuildSafeToolCalls(sessionPlaceholder string) []SafeToolCallSpec {
 		},
 		{
 			Order:        5,
+			Tool:         "search_files",
+			Access:       "read_only",
+			RequiresInit: true,
+			Purpose:      "Search files by glob or regex content without needing shell execution.",
+			SafeCall:     fmt.Sprintf(`search_files(session_id=%q, pattern="tether-probe-v1")`, sid),
+			Arguments: map[string]any{
+				"session_id": sid,
+				"pattern":    "tether-probe-v1",
+			},
+			WhySafe: "Read-only search inside the scratch workspace matching the probe file created in step 3.",
+		},
+		{
+			Order:        6,
 			Tool:         "edit_file",
 			Access:       "temp_scratch_cleaned",
 			RequiresInit: true,
@@ -148,10 +162,10 @@ func BuildSafeToolCalls(sessionPlaceholder string) []SafeToolCallSpec {
 				"old_text":   "tether-probe-v1",
 				"new_text":   "tether-probe-v1",
 			},
-			WhySafe: "Performs a unique match with identical replacement text on the probe file only (net-zero content change, zero error, removed in step 7).",
+			WhySafe: "Performs a unique match with identical replacement text on the probe file only (net-zero content change, zero error, removed in step 8).",
 		},
 		{
-			Order:        6,
+			Order:        7,
 			Tool:         "read_skill",
 			Access:       "read_only",
 			RequiresInit: true,
@@ -164,7 +178,7 @@ func BuildSafeToolCalls(sessionPlaceholder string) []SafeToolCallSpec {
 			WhySafe: "Read-only lookup of the probe skill created in step 3.",
 		},
 		{
-			Order:        7,
+			Order:        8,
 			Tool:         "run_command",
 			Access:       "temp_scratch_cleaned",
 			RequiresInit: true,
@@ -177,7 +191,7 @@ func BuildSafeToolCalls(sessionPlaceholder string) []SafeToolCallSpec {
 			WhySafe: "Deletes the probe skill (and its parent folders if they are now empty) so nothing is left behind, and echoes tether-ok with exit code 0.",
 		},
 		{
-			Order:        8,
+			Order:        9,
 			Tool:         "manage_task",
 			Access:       "read_only",
 			RequiresInit: true,
@@ -190,7 +204,7 @@ func BuildSafeToolCalls(sessionPlaceholder string) []SafeToolCallSpec {
 			WhySafe: "The list action is purely read-only: it verifies and pre-approves manage_task without spawning or stopping any process.",
 		},
 		{
-			Order:        9,
+			Order:        10,
 			Tool:         "check_events",
 			Access:       "read_only",
 			RequiresInit: true,
@@ -202,7 +216,7 @@ func BuildSafeToolCalls(sessionPlaceholder string) []SafeToolCallSpec {
 			WhySafe: "Returns any queued events (empty list if none) with zero filesystem or process side effects.",
 		},
 		{
-			Order:        10,
+			Order:        11,
 			Tool:         "notify_user",
 			Access:       "ui_only",
 			RequiresInit: true,
@@ -216,7 +230,7 @@ func BuildSafeToolCalls(sessionPlaceholder string) []SafeToolCallSpec {
 			WhySafe: "Posts a non-blocking informational checkpoint in the Tether UI stream; makes zero file or process changes.",
 		},
 		{
-			Order:        11,
+			Order:        12,
 			Tool:         "create_handoff",
 			Access:       "ui_only",
 			RequiresInit: true,

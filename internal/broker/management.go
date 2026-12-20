@@ -97,10 +97,16 @@ func (b *Broker) ApproveHost(ctx context.Context, userID, hostID string) error {
 	if err := b.store.UpdateHostStatus(ctx, userID, hostID, "approved"); err != nil {
 		return err
 	}
+	payload := map[string]string{"host_id": hostID, "status": "approved"}
+	if u, err := b.store.GetUserByID(ctx, userID); err == nil && u.DefaultConfigHostID == "" {
+		if err := b.store.SetUserDefaultConfigHost(ctx, userID, hostID); err == nil {
+			payload["default_config_host_id"] = hostID
+		}
+	}
 	b.hosts.NotifyApproved(hostID)
 	b.events.Publish(userID, protocol.UIStreamEvent{
 		Type:      "host_updated",
-		Payload:   map[string]string{"host_id": hostID, "status": "approved"},
+		Payload:   payload,
 		Timestamp: time.Now().UTC(),
 	})
 	return nil
@@ -110,10 +116,30 @@ func (b *Broker) RevokeHost(ctx context.Context, userID, hostID string) error {
 	if err := b.store.UpdateHostStatus(ctx, userID, hostID, "revoked"); err != nil {
 		return err
 	}
+	payload := map[string]string{"host_id": hostID, "status": "revoked"}
+	if u, err := b.store.GetUserByID(ctx, userID); err == nil && u.DefaultConfigHostID == hostID {
+		nextHostID := ""
+		if approved, err := b.store.ListApprovedHostsByUser(ctx, userID); err == nil && len(approved) > 0 {
+			sort.Slice(approved, func(i, j int) bool {
+				li, lj := approved[i].LastSeen, approved[j].LastSeen
+				if li != nil && lj != nil && !li.Equal(*lj) {
+					return li.After(*lj)
+				}
+				if (li != nil) != (lj != nil) {
+					return li != nil
+				}
+				return approved[i].UpdatedAt.After(approved[j].UpdatedAt)
+			})
+			nextHostID = approved[0].ID
+		}
+		if err := b.store.SetUserDefaultConfigHost(ctx, userID, nextHostID); err == nil {
+			payload["default_config_host_id"] = nextHostID
+		}
+	}
 	b.hosts.NotifyRevoked(hostID)
 	b.events.Publish(userID, protocol.UIStreamEvent{
 		Type:      "host_updated",
-		Payload:   map[string]string{"host_id": hostID, "status": "revoked"},
+		Payload:   payload,
 		Timestamp: time.Now().UTC(),
 	})
 	return nil
@@ -131,6 +157,9 @@ func (b *Broker) SetDefaultConfigHost(ctx context.Context, userID, hostID string
 		}
 		if h.UserID != userID {
 			return store.ErrNotFound
+		}
+		if h.Status != "approved" {
+			return fmt.Errorf("host %q is %s; only approved hosts can be selected as default config host", h.Name, h.Status)
 		}
 	}
 	return b.store.SetUserDefaultConfigHost(ctx, userID, hostID)
@@ -225,6 +254,7 @@ func (b *Broker) CloseSession(ctx context.Context, userID, sessionID string) (*p
 		sess.State = "closed"
 		b.cancelSessionApprovals(userID, sess.ID)
 		b.events.Clear(sess.ID)
+		_ = b.store.DeleteFileBaselinesBySession(ctx, sess.ID)
 		b.events.Publish(userID, protocol.UIStreamEvent{
 			Type:      "session_updated",
 			SessionID: sess.ID,
@@ -235,13 +265,15 @@ func (b *Broker) CloseSession(ctx context.Context, userID, sessionID string) (*p
 	return sess, nil
 }
 
-// SessionTimeline aggregates a session's tool calls, background tasks, handoffs, and pending events.
+// SessionTimeline aggregates a session's tool calls, background tasks, handoffs, plan, baselines, and pending events.
 type SessionTimeline struct {
-	Session       *protocol.SessionInfo   `json:"session"`
-	ToolCalls     []protocol.ToolCallLog  `json:"tool_calls"`
-	Tasks         []protocol.TaskInfo     `json:"tasks"`
-	Handoffs      []protocol.HandoffCard  `json:"handoffs"`
-	PendingEvents []protocol.SessionEvent `json:"pending_events"`
+	Session       *protocol.SessionInfo    `json:"session"`
+	ToolCalls     []protocol.ToolCallLog   `json:"tool_calls"`
+	Tasks         []protocol.TaskInfo      `json:"tasks"`
+	Handoffs      []protocol.HandoffCard   `json:"handoffs"`
+	PendingEvents []protocol.SessionEvent  `json:"pending_events"`
+	Plan          []protocol.PlanStep      `json:"plan,omitempty"`
+	Baselines     []store.FileBaselineMeta `json:"baselines,omitempty"`
 }
 
 func (b *Broker) GetSessionTimeline(ctx context.Context, userID, sessionID string) (*SessionTimeline, error) {
@@ -291,12 +323,147 @@ func (b *Broker) GetSessionTimeline(ctx context.Context, userID, sessionID strin
 	if pending == nil {
 		pending = []protocol.SessionEvent{}
 	}
+	plan := b.latestSessionPlan(ctx, userID, sessionID)
+	if len(plan) == 0 && sess.ParentSessionID != "" {
+		if hof, hErr := b.store.GetHandoffClaimedBy(ctx, userID, sessionID); hErr == nil && !hof.ExpectResponse {
+			plan = b.latestSessionPlan(ctx, userID, sess.ParentSessionID)
+		}
+	}
+	baselines, _ := b.store.ListFileBaselineMeta(ctx, userID, sessionID)
+	if baselines == nil {
+		baselines = []store.FileBaselineMeta{}
+	}
 	return &SessionTimeline{
 		Session:       sess,
 		ToolCalls:     toolCalls,
 		Tasks:         tasks,
 		Handoffs:      handoffs,
 		PendingEvents: pending,
+		Plan:          plan,
+		Baselines:     baselines,
+	}, nil
+}
+
+// RevertFileResult describes the outcome of a UI-initiated file revert.
+type RevertFileResult struct {
+	Path       string    `json:"path"`
+	Action     string    `json:"action"` // restored | deleted
+	RevertedAt time.Time `json:"reverted_at"`
+}
+
+// RevertSessionFile restores a file to its pre-session baseline (or deletes it if created during this session).
+// UI-only: HTTP callers must reject MCP bearer tokens before calling this method.
+func (b *Broker) RevertSessionFile(ctx context.Context, userID, sessionID, rawPath string, force bool) (*RevertFileResult, error) {
+	sess, err := b.requireActiveSession(ctx, userID, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	normPath := normalizeBaselinePath(sess.Workspace, rawPath)
+	if normPath == "" {
+		return nil, errors.New("path is required")
+	}
+	bl, err := b.store.GetFileBaseline(ctx, userID, sess.ID, normPath)
+	if errors.Is(err, store.ErrNotFound) && rawPath != normPath {
+		bl, err = b.store.GetFileBaseline(ctx, userID, sess.ID, strings.TrimSpace(rawPath))
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	dispatchRevert := func(target *store.FileBaseline) error {
+		params := protocol.RevertFileParams{
+			Path:           target.Path,
+			Existed:        target.Existed,
+			Content:        target.Content,
+			Mode:           target.Mode,
+			ExpectedSHA256: target.LastAfterSHA256,
+			Force:          force,
+		}
+		var dErr error
+		switch sess.TargetKind {
+		case protocol.TargetSandbox:
+			if b.sandbox == nil {
+				return errors.New("sandbox runtime is not available on this broker")
+			}
+			dErr = b.sandbox.RevertFile(ctx, sess.ContainerID, sess.Workspace, params)
+		case protocol.TargetHost:
+			if dErr = b.requireHostMinVersion(sess.Target, "0.3.0", "revert_file"); dErr == nil {
+				_, dErr = b.callHostTool(ctx, sess.Target, sess.ID, sess.Workspace, "revert_file", params)
+			}
+		default:
+			return fmt.Errorf("unsupported target kind %q", sess.TargetKind)
+		}
+		if dErr != nil && strings.HasPrefix(strings.ToLower(strings.TrimSpace(dErr.Error())), "conflict:") {
+			return fmt.Errorf("%w: %s", ErrFileConflict, strings.TrimSpace(strings.TrimPrefix(dErr.Error(), "conflict:")))
+		}
+		return dErr
+	}
+
+	// If reverting the destination of a move_to, restore its linked source first so the file is never lost.
+	var linkedSrc *store.FileBaseline
+	if bl.LinkedPath != "" {
+		if srcBl, sErr := b.store.GetFileBaseline(ctx, userID, sess.ID, bl.LinkedPath); sErr == nil && srcBl.RevertedAt == nil {
+			if err := dispatchRevert(srcBl); err != nil {
+				return nil, err
+			}
+			linkedSrc = srcBl
+		}
+	}
+
+	if err := dispatchRevert(bl); err != nil {
+		return nil, err
+	}
+
+	now := time.Now().UTC()
+	if err := b.store.MarkFileBaselineReverted(ctx, userID, sess.ID, bl.Path, now); err != nil {
+		return nil, err
+	}
+	if linkedSrc != nil {
+		_ = b.store.MarkFileBaselineReverted(ctx, userID, sess.ID, linkedSrc.Path, now)
+		b.events.Publish(userID, protocol.UIStreamEvent{
+			Type:      "baseline_updated",
+			SessionID: sess.ID,
+			Payload: store.FileBaselineMeta{
+				Path:       linkedSrc.Path,
+				Existed:    linkedSrc.Existed,
+				RevertedAt: &now,
+				CreatedAt:  linkedSrc.CreatedAt,
+			},
+			Timestamp: now,
+		})
+	}
+	action := "deleted"
+	if bl.Existed {
+		action = "restored"
+	}
+	b.events.Publish(userID, protocol.UIStreamEvent{
+		Type:      "baseline_updated",
+		SessionID: sess.ID,
+		Payload: store.FileBaselineMeta{
+			Path:       bl.Path,
+			Existed:    bl.Existed,
+			LinkedPath: bl.LinkedPath,
+			RevertedAt: &now,
+			CreatedAt:  bl.CreatedAt,
+		},
+		Timestamp: now,
+	})
+	body := fmt.Sprintf("The user reverted %s to its pre-session state (%s) from the Tether UI.", bl.Path, action)
+	if linkedSrc != nil {
+		body = fmt.Sprintf("The user undid the move from %s to %s (restored %s and removed %s) from the Tether UI.", linkedSrc.Path, bl.Path, linkedSrc.Path, bl.Path)
+	}
+	b.events.Enqueue(protocol.SessionEvent{
+		SessionID: sess.ID,
+		UserID:    userID,
+		Kind:      "file_reverted",
+		Title:     fmt.Sprintf("User reverted %s", bl.Path),
+		Body:      body,
+		Meta:      map[string]any{"path": bl.Path, "action": action},
+	})
+	return &RevertFileResult{
+		Path:       bl.Path,
+		Action:     action,
+		RevertedAt: now,
 	}, nil
 }
 

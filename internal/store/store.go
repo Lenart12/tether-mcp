@@ -328,6 +328,22 @@ CREATE TABLE IF NOT EXISTS handoffs (
 CREATE INDEX IF NOT EXISTS idx_handoffs_session ON handoffs(session_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_handoffs_user ON handoffs(user_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_handoffs_link_token ON handoffs(link_token);
+
+CREATE TABLE IF NOT EXISTS file_baselines (
+	session_id        TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+	path              TEXT NOT NULL,
+	user_id           TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+	existed           INTEGER NOT NULL,
+	content           BLOB NOT NULL DEFAULT X'',
+	mode              INTEGER NOT NULL DEFAULT 0,
+	last_after_sha256 TEXT NOT NULL DEFAULT '',
+	skipped           INTEGER NOT NULL DEFAULT 0,
+	linked_path       TEXT NOT NULL DEFAULT '',
+	reverted_at       INTEGER,
+	created_at        INTEGER NOT NULL,
+	PRIMARY KEY (session_id, path)
+);
+CREATE INDEX IF NOT EXISTS idx_file_baselines_session ON file_baselines(session_id);
 `
 	_, err := s.db.Exec(schema)
 	return err

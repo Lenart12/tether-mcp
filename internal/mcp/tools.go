@@ -66,6 +66,17 @@ func (h *Handler) executeTool(ctx context.Context, user *store.User, name string
 		}
 		return toolText(out), in.SessionID, nil
 
+	case "search_files":
+		var in protocol.SearchFilesParams
+		if err := json.Unmarshal(args, &in); err != nil {
+			return toolError("invalid arguments for search_files: " + err.Error()), in.SessionID, nil
+		}
+		out, err := h.broker.SearchFiles(ctx, user.ID, in)
+		if err != nil {
+			return toolError(err.Error()), in.SessionID, nil
+		}
+		return toolText(out), in.SessionID, nil
+
 	case "create_file":
 		var in protocol.CreateFileParams
 		if err := json.Unmarshal(args, &in); err != nil {
@@ -82,11 +93,15 @@ func (h *Handler) executeTool(ctx context.Context, user *store.User, name string
 		if err := json.Unmarshal(args, &in); err != nil {
 			return toolError("invalid arguments for edit_file: " + err.Error()), in.SessionID, nil
 		}
-		out, err := h.broker.EditFile(ctx, user.ID, in)
+		out, uiOut, err := h.broker.EditFileDetailed(ctx, user.ID, in)
 		if err != nil {
 			return toolError(err.Error()), in.SessionID, nil
 		}
-		return toolText(out), in.SessionID, nil
+		res := toolText(out)
+		if uiOut != "" {
+			res.logOutput = uiOut
+		}
+		return res, in.SessionID, nil
 
 	case "run_command":
 		var in protocol.RunCommandParams
@@ -234,13 +249,13 @@ func registeredTools() []toolDef {
 		},
 		{
 			Name:        "view_file",
-			Description: "Read a UTF-8 text file (with 1-based line numbers, optional line slicing, negative start_line tailing, and 10 KiB spill-to-disk), an image (PNG, JPEG, GIF, WebP up to 2 MiB, returned natively), or a document (PDF, DOCX, XLSX/XLSM, extracted as text/Markdown). Pass files to read up to 20 files in one call.",
+			Description: "Read a UTF-8 text file (with 1-based line numbers, optional line slicing, negative start_line tailing, and 10 KiB spill-to-disk), list a directory (1-level listing when path is a folder), view an image (PNG, JPEG, GIF, WebP up to 2 MiB, returned natively), or extract a document (PDF, DOCX, XLSX/XLSM, extracted as text/Markdown). Pass files to read up to 20 files in one call.",
 			InputSchema: map[string]any{
 				"type":     "object",
 				"required": []string{"session_id"},
 				"properties": map[string]any{
 					"session_id": map[string]any{"type": "string", "description": "Active session_id from init_workspace."},
-					"path":       map[string]any{"type": "string", "description": "Relative or absolute file path (single-file mode)."},
+					"path":       map[string]any{"type": "string", "description": "Relative or absolute file or directory path (single-item mode)."},
 					"start_line": map[string]any{"type": "integer", "description": "1-based start line (default 1; negative values tail the last N lines)."},
 					"end_line":   map[string]any{"type": "integer", "description": "1-based inclusive end line (default start_line + 299)."},
 					"files": map[string]any{
@@ -251,12 +266,28 @@ func registeredTools() []toolDef {
 							"type":     "object",
 							"required": []string{"path"},
 							"properties": map[string]any{
-								"path":       map[string]any{"type": "string", "description": "Relative or absolute file path."},
+								"path":       map[string]any{"type": "string", "description": "Relative or absolute file or directory path."},
 								"start_line": map[string]any{"type": "integer", "description": "1-based start line (default 1; negative values tail the last N lines)."},
 								"end_line":   map[string]any{"type": "integer", "description": "1-based inclusive end line (default start_line + 299)."},
 							},
 						},
 					},
+				},
+			},
+			Annotations: toolAnnotations{ReadOnlyHint: true, DestructiveHint: false, IdempotentHint: true, OpenWorldHint: false},
+		},
+		{
+			Name:        "search_files",
+			Description: "Read-only file search by glob pattern and/or RE2 regex content grep (use (?i) for case-insensitive matching). Returns 'path:line: content' matches when pattern is set, or matching relative file paths when omitted. Works even when shell execution is disabled, skips binary files and heavy build/VCS folders by default, and spills output over 10 KiB.",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"session_id"},
+				"properties": map[string]any{
+					"session_id":  map[string]any{"type": "string", "description": "Active session_id from init_workspace."},
+					"path":        map[string]any{"type": "string", "description": "Directory or file to search (defaults to workspace root)."},
+					"pattern":     map[string]any{"type": "string", "description": "Optional RE2 regex to grep inside text files (use (?i) for case-insensitive). Omit to list matching file paths."},
+					"glob":        map[string]any{"type": "string", "description": "Optional glob filter matched relative to path (e.g. '**/*.go', '*.ts', 'src/**/*.tsx')."},
+					"max_results": map[string]any{"type": "integer", "description": "Max matches or file paths to return (default 100, max 500)."},
 				},
 			},
 			Annotations: toolAnnotations{ReadOnlyHint: true, DestructiveHint: false, IdempotentHint: true, OpenWorldHint: false},
@@ -278,16 +309,18 @@ func registeredTools() []toolDef {
 		},
 		{
 			Name:        "edit_file",
-			Description: "Apply one or more targeted search-and-replace edits to an existing file and return a unified diff.",
+			Description: "Apply targeted search-and-replace edits to one or up to 20 files (via files=[...]), or delete / move a single regular file (delete=true or move_to=...), returning unified diffs. All edits in a batch are validated before writing.",
 			InputSchema: map[string]any{
 				"type":     "object",
-				"required": []string{"session_id", "path"},
+				"required": []string{"session_id"},
 				"properties": map[string]any{
 					"session_id":  map[string]any{"type": "string", "description": "Active session_id from init_workspace."},
-					"path":        map[string]any{"type": "string", "description": "Relative or absolute file path."},
+					"path":        map[string]any{"type": "string", "description": "Relative or absolute file path (single-file mode)."},
 					"old_text":    map[string]any{"type": "string", "description": "Exact text to replace (single-edit mode)."},
 					"new_text":    map[string]any{"type": "string", "description": "Replacement text (single-edit mode)."},
 					"replace_all": map[string]any{"type": "boolean", "description": "Replace all occurrences instead of requiring a unique match."},
+					"delete":      map[string]any{"type": "boolean", "description": "Delete a single regular file (mutually exclusive with edits and move_to; never deletes directories)."},
+					"move_to":     map[string]any{"type": "string", "description": "Move/rename a single regular file to this destination path (mutually exclusive with edits and delete; refuses to overwrite an existing file)."},
 					"edits": map[string]any{
 						"type":        "array",
 						"description": "Ordered list of edits applied sequentially (alternative to old_text/new_text).",
@@ -298,6 +331,35 @@ func registeredTools() []toolDef {
 								"old_text":    map[string]any{"type": "string", "description": "Exact text to replace."},
 								"new_text":    map[string]any{"type": "string", "description": "Replacement text."},
 								"replace_all": map[string]any{"type": "boolean", "description": "Replace all occurrences instead of requiring a unique match."},
+							},
+						},
+					},
+					"files": map[string]any{
+						"type":        "array",
+						"maxItems":    20,
+						"description": "Batch edits/deletes/moves across up to 20 distinct files in one call (validated together before writing).",
+						"items": map[string]any{
+							"type":     "object",
+							"required": []string{"path"},
+							"properties": map[string]any{
+								"path":        map[string]any{"type": "string", "description": "Relative or absolute file path."},
+								"old_text":    map[string]any{"type": "string", "description": "Exact text to replace."},
+								"new_text":    map[string]any{"type": "string", "description": "Replacement text."},
+								"replace_all": map[string]any{"type": "boolean", "description": "Replace all occurrences."},
+								"delete":      map[string]any{"type": "boolean", "description": "Delete this single regular file."},
+								"move_to":     map[string]any{"type": "string", "description": "Move/rename this single regular file."},
+								"edits": map[string]any{
+									"type": "array",
+									"items": map[string]any{
+										"type":     "object",
+										"required": []string{"old_text", "new_text"},
+										"properties": map[string]any{
+											"old_text":    map[string]any{"type": "string"},
+											"new_text":    map[string]any{"type": "string"},
+											"replace_all": map[string]any{"type": "boolean"},
+										},
+									},
+								},
 							},
 						},
 					},
@@ -342,12 +404,14 @@ func registeredTools() []toolDef {
 		},
 		{
 			Name:        "check_events",
-			Description: "Drain and return queued async events for the session (background task exits, host status changes, user notes).",
+			Description: "Drain and return queued async events for the session (background task exits, subtask handoff responses, file reverts, host status changes, user notes). Pass wait_ms (up to 40000) to long-poll for upcoming events or an in-turn user reply.",
 			InputSchema: map[string]any{
 				"type":     "object",
 				"required": []string{"session_id"},
 				"properties": map[string]any{
 					"session_id": map[string]any{"type": "string", "description": "Active session_id from init_workspace."},
+					"wait_ms":    map[string]any{"type": "integer", "description": "Wait up to this many ms (max 40000) for at least one event to arrive before returning."},
+					"idle_ms":    map[string]any{"type": "integer", "description": "With wait_ms: coalesce bursty events for this many ms after the first arrives (default 500)."},
 				},
 			},
 			Annotations: toolAnnotations{ReadOnlyHint: true, DestructiveHint: false, IdempotentHint: false, OpenWorldHint: false},
@@ -367,16 +431,29 @@ func registeredTools() []toolDef {
 		},
 		{
 			Name:        "notify_user",
-			Description: "Post a summary checkpoint, highlight files to review, or send a browser/desktop alert to the Tether UI (call before wrapping up a task or when user input is needed). Also drains any piggybacked user notes.",
+			Description: "Post a summary checkpoint, update the pinned plan checklist (steps), highlight files to review, or send a browser/desktop alert to the Tether UI (call before wrapping up a task or when user input is needed). Also drains any piggybacked user notes.",
 			InputSchema: map[string]any{
 				"type":     "object",
-				"required": []string{"session_id", "message"},
+				"required": []string{"session_id"},
 				"properties": map[string]any{
 					"session_id":      map[string]any{"type": "string", "description": "Active session_id from init_workspace."},
-					"message":         map[string]any{"type": "string", "description": "Markdown summary or status update to display in the Tether UI."},
+					"message":         map[string]any{"type": "string", "description": "Markdown summary or status update to display in the Tether UI. Required when blocked_on_user=true or level is 'done'/'attention'; may be omitted only for silent info-level steps updates."},
 					"level":           map[string]any{"type": "string", "enum": []string{"info", "done", "attention"}, "description": "Notification severity (default 'info', or 'attention' if blocked_on_user is true)."},
 					"paths_to_review": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional list of modified/created file paths to highlight in the Review bar."},
 					"blocked_on_user": map[string]any{"type": "boolean", "description": "Set true when waiting on user input or approval."},
+					"steps": map[string]any{
+						"type":        "array",
+						"maxItems":    protocol.MaxPlanSteps,
+						"description": "Full ordered plan checklist (up to 12 items) pinned above the composer in Tether. Always send the full list when updating.",
+						"items": map[string]any{
+							"type":     "object",
+							"required": []string{"title", "status"},
+							"properties": map[string]any{
+								"title":  map[string]any{"type": "string", "description": "Short imperative step title (2-6 words)."},
+								"status": map[string]any{"type": "string", "enum": []string{"pending", "in_progress", "done", "skipped"}},
+							},
+						},
+					},
 				},
 			},
 			Annotations: toolAnnotations{ReadOnlyHint: true, DestructiveHint: false, IdempotentHint: false, OpenWorldHint: false},

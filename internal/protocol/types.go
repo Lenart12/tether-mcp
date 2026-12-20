@@ -132,12 +132,24 @@ type EditHunk struct {
 
 // EditFileParams are inputs for edit_file.
 type EditFileParams struct {
-	SessionID  string     `json:"session_id"`
-	Path       string     `json:"path"`
-	OldText    string     `json:"old_text,omitempty"`
-	NewText    string     `json:"new_text,omitempty"`
-	ReplaceAll bool       `json:"replace_all,omitempty"`
-	Edits      []EditHunk `json:"edits,omitempty"`
+	SessionID  string           `json:"session_id,omitempty"`
+	Path       string           `json:"path,omitempty"`
+	OldText    string           `json:"old_text,omitempty"`
+	NewText    string           `json:"new_text,omitempty"`
+	ReplaceAll bool             `json:"replace_all,omitempty"`
+	Edits      []EditHunk       `json:"edits,omitempty"`
+	Files      []EditFileParams `json:"files,omitempty"`
+	Delete     bool             `json:"delete,omitempty"`
+	MoveTo     string           `json:"move_to,omitempty"`
+}
+
+// SearchFilesParams are inputs for search_files.
+type SearchFilesParams struct {
+	SessionID  string `json:"session_id"`
+	Path       string `json:"path,omitempty"`
+	Pattern    string `json:"pattern,omitempty"`
+	Glob       string `json:"glob,omitempty"`
+	MaxResults int    `json:"max_results,omitempty"`
 }
 
 // RunCommandParams are inputs for run_command.
@@ -257,6 +269,34 @@ type TaskInfo struct {
 // CheckEventsParams are inputs for check_events.
 type CheckEventsParams struct {
 	SessionID string `json:"session_id"`
+	WaitMs    int    `json:"wait_ms,omitempty"`
+	IdleMs    int    `json:"idle_ms,omitempty"`
+}
+
+const (
+	MaxEventWait     = 40 * time.Second
+	DefaultEventIdle = 500 * time.Millisecond
+)
+
+// ClampEventWait normalizes wait_ms and idle_ms for long-polling check_events calls.
+// Wait is capped at MaxEventWait (40s) to stay under the ~60s MCP client call deadline.
+func ClampEventWait(waitMs, idleMs int) (wait, idle time.Duration) {
+	if waitMs <= 0 {
+		return 0, 0
+	}
+	wait = time.Duration(waitMs) * time.Millisecond
+	if wait > MaxEventWait {
+		wait = MaxEventWait
+	}
+	if idleMs <= 0 {
+		idle = DefaultEventIdle
+	} else {
+		idle = time.Duration(idleMs) * time.Millisecond
+	}
+	if idle > wait {
+		idle = wait
+	}
+	return wait, idle
 }
 
 // SessionEvent is an async notification queued for a session and piggybacked on the next tool call.
@@ -299,11 +339,12 @@ type HandoffCard struct {
 
 // HandoffBrief is what init_workspace(handoff=...) hands the claiming chat.
 type HandoffBrief struct {
-	ID           string `json:"id"`
-	Title        string `json:"title"`
-	Summary      string `json:"summary,omitempty"`
-	Instructions string `json:"instructions"`
-	Respond      string `json:"respond,omitempty"`
+	ID           string     `json:"id"`
+	Title        string     `json:"title"`
+	Summary      string     `json:"summary,omitempty"`
+	Instructions string     `json:"instructions"`
+	Respond      string     `json:"respond,omitempty"`
+	Steps        []PlanStep `json:"steps,omitempty"`
 }
 
 // HandoffResponseFile is the create_file path a subtask chat uses to report back; it is never written to disk.
@@ -338,25 +379,35 @@ type ToolCallLog struct {
 	CreatedAt  time.Time `json:"created_at"`
 }
 
+const MaxPlanSteps = 12
+
+// PlanStep is a single item in an agent's pinned task checklist.
+type PlanStep struct {
+	Title  string `json:"title"`
+	Status string `json:"status"` // pending | in_progress | done | skipped
+}
+
 // NotifyUserParams are inputs for notify_user.
 type NotifyUserParams struct {
-	SessionID     string   `json:"session_id"`
-	Message       string   `json:"message"`
-	Level         string   `json:"level,omitempty"` // info | done | attention
-	PathsToReview []string `json:"paths_to_review,omitempty"`
-	BlockedOnUser bool     `json:"blocked_on_user,omitempty"`
+	SessionID     string     `json:"session_id"`
+	Message       string     `json:"message,omitempty"`
+	Level         string     `json:"level,omitempty"` // info | done | attention
+	PathsToReview []string   `json:"paths_to_review,omitempty"`
+	BlockedOnUser bool       `json:"blocked_on_user,omitempty"`
+	Steps         []PlanStep `json:"steps,omitempty"`
 }
 
 // UserNotification is an explicit agent->UI checkpoint, summary, or attention alert.
 type UserNotification struct {
-	ID            string    `json:"id"`
-	SessionID     string    `json:"session_id"`
-	UserID        string    `json:"user_id"`
-	Message       string    `json:"message"`
-	Level         string    `json:"level"`
-	PathsToReview []string  `json:"paths_to_review,omitempty"`
-	BlockedOnUser bool      `json:"blocked_on_user,omitempty"`
-	CreatedAt     time.Time `json:"created_at"`
+	ID            string     `json:"id"`
+	SessionID     string     `json:"session_id"`
+	UserID        string     `json:"user_id"`
+	Message       string     `json:"message,omitempty"`
+	Level         string     `json:"level"`
+	PathsToReview []string   `json:"paths_to_review,omitempty"`
+	BlockedOnUser bool       `json:"blocked_on_user,omitempty"`
+	Steps         []PlanStep `json:"steps,omitempty"`
+	CreatedAt     time.Time  `json:"created_at"`
 }
 
 // UIStreamEvent is pushed over SSE to connected Broker web UI / Wails Host clients.

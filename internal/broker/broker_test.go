@@ -15,9 +15,12 @@ import (
 )
 
 type mockSandbox struct {
-	lastSpawnOpts sandbox.SpawnOptions
-	files         map[string]string
-	removed       []string
+	lastSpawnOpts    sandbox.SpawnOptions
+	lastSnapshotName string
+	files            map[string]string
+	removed          []string
+	revertErr        error
+	lastRevert       *protocol.RevertFileParams
 }
 
 func (m *mockSandbox) Spawn(_ context.Context, opts sandbox.SpawnOptions) (*sandbox.SpawnResult, error) {
@@ -38,7 +41,8 @@ func (m *mockSandbox) Remove(_ context.Context, id string) error {
 	return nil
 }
 
-func (m *mockSandbox) Snapshot(_ context.Context, _, ws string) (*protocol.WorkspaceSnapshot, error) {
+func (m *mockSandbox) Snapshot(_ context.Context, _, ws, wsName string) (*protocol.WorkspaceSnapshot, error) {
+	m.lastSnapshotName = wsName
 	return &protocol.WorkspaceSnapshot{
 		Workspace:     ws,
 		FilesTopLevel: []string{"README.md"},
@@ -51,17 +55,64 @@ func (m *mockSandbox) ViewFile(_ context.Context, _, _ string, p protocol.ViewFi
 	return "File: " + p.Path + "\n   1 | " + m.files[p.Path], nil, nil
 }
 
-func (m *mockSandbox) CreateFile(_ context.Context, _, _ string, p protocol.CreateFileParams) (string, error) {
+func (m *mockSandbox) SearchFiles(_ context.Context, _, _ string, p protocol.SearchFilesParams) (string, error) {
+	return "mock-search:" + p.Pattern + ":" + p.Glob, nil
+}
+
+func (m *mockSandbox) CreateFile(_ context.Context, _, _ string, p protocol.CreateFileParams) (protocol.ToolResponse, error) {
 	if m.files == nil {
 		m.files = map[string]string{}
 	}
+	orig, existed := m.files[p.Path]
 	m.files[p.Path] = p.Content
-	return "Wrote " + p.Path, nil
+	return protocol.ToolResponse{
+		Output: "Wrote " + p.Path,
+		Baselines: []protocol.FileChangeBaseline{{
+			Path:        p.Path,
+			Existed:     existed,
+			Content:     []byte(orig),
+			Mode:        0o644,
+			AfterSHA256: "sha-" + p.Content,
+		}},
+	}, nil
 }
 
-func (m *mockSandbox) EditFile(_ context.Context, _, _ string, p protocol.EditFileParams) (string, error) {
-	m.files[p.Path] = strings.Replace(m.files[p.Path], p.OldText, p.NewText, 1)
-	return "Updated " + p.Path, nil
+func (m *mockSandbox) EditFile(_ context.Context, _, _ string, p protocol.EditFileParams) (protocol.ToolResponse, error) {
+	if m.files == nil {
+		m.files = map[string]string{}
+	}
+	orig := m.files[p.Path]
+	updated := strings.Replace(orig, p.OldText, p.NewText, 1)
+	m.files[p.Path] = updated
+	out := "Updated " + p.Path
+	return protocol.ToolResponse{
+		Output:   out,
+		UIOutput: out,
+		Baselines: []protocol.FileChangeBaseline{{
+			Path:        p.Path,
+			Existed:     true,
+			Content:     []byte(orig),
+			Mode:        0o644,
+			AfterSHA256: "sha-" + updated,
+		}},
+	}, nil
+}
+
+func (m *mockSandbox) RevertFile(_ context.Context, _, _ string, p protocol.RevertFileParams) error {
+	cp := p
+	m.lastRevert = &cp
+	if m.revertErr != nil {
+		return m.revertErr
+	}
+	if m.files == nil {
+		m.files = map[string]string{}
+	}
+	if p.Existed {
+		m.files[p.Path] = string(p.Content)
+	} else {
+		delete(m.files, p.Path)
+	}
+	return nil
 }
 
 func (m *mockSandbox) RunCommand(_ context.Context, _, _, _ string, p protocol.RunCommandParams) (string, error) {
@@ -344,7 +395,7 @@ func TestHandoffParentSessionLinkAndBootstrapGuide(t *testing.T) {
 	if guide.ActiveSession == nil || guide.ActiveSession.ID != childRes.Snapshot.SessionID {
 		t.Fatalf("expected active session in bootstrap guide, got %+v", guide.ActiveSession)
 	}
-	if len(guide.Features) == 0 || len(guide.Limitations) == 0 || len(guide.DeploymentCheckSteps) == 0 || len(guide.OnboardingFlow) == 0 || len(guide.SafeToolCalls) != 11 || len(guide.NextIdeas) == 0 {
+	if len(guide.Features) == 0 || len(guide.Limitations) == 0 || len(guide.DeploymentCheckSteps) == 0 || len(guide.OnboardingFlow) == 0 || len(guide.SafeToolCalls) != 12 || len(guide.NextIdeas) == 0 {
 		t.Fatalf("unexpected bootstrap guide payload: %+v", guide)
 	}
 	if !strings.Contains(strings.ToLower(strings.Join(guide.Limitations, "\n")), "single reply") {

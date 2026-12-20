@@ -89,8 +89,9 @@ type toolContent struct {
 }
 
 type callToolResult struct {
-	Content []toolContent `json:"content"`
-	IsError bool          `json:"isError,omitempty"`
+	Content   []toolContent `json:"content"`
+	IsError   bool          `json:"isError,omitempty"`
+	logOutput string        // optional unspilled output stored in ToolCallLog for the UI
 }
 
 const (
@@ -413,8 +414,12 @@ func (h *Handler) handleToolCall(ctx context.Context, rawParams json.RawMessage)
 		Running:   true,
 		CreatedAt: start.UTC(),
 	}
-	if trackedInFlight && p.Name == "run_command" {
-		timer := time.AfterFunc(runningToolCallDelay, func() {
+	if trackedInFlight && shouldPublishRunningToolCall(p.Name, args) {
+		delay := runningToolCallDelay
+		if p.Name == "check_events" {
+			delay = 150 * time.Millisecond
+		}
+		timer := time.AfterFunc(delay, func() {
 			runMu.Lock()
 			defer runMu.Unlock()
 			if !runFinished {
@@ -476,7 +481,9 @@ func (h *Handler) handleToolCall(ctx context.Context, rawParams json.RawMessage)
 	// Record tool call in SQLite + push to UI SSE stream when scoped to a verified session.
 	if verifiedSession && sessionID != "" {
 		var outText string
-		if len(res.Content) > 0 {
+		if res.logOutput != "" {
+			outText = res.logOutput
+		} else if len(res.Content) > 0 {
 			outText = res.Content[0].Text
 		}
 		// WithoutCancel: the result must persist even when the MCP client gave up waiting (e.g. its 60s deadline).
@@ -530,6 +537,21 @@ func writeRPC(w http.ResponseWriter, status int, resp rpcResponse) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(resp)
+}
+
+func shouldPublishRunningToolCall(name string, args json.RawMessage) bool {
+	switch name {
+	case "run_command":
+		return true
+	case "check_events", "manage_task":
+		var p struct {
+			WaitMs int `json:"wait_ms"`
+		}
+		_ = json.Unmarshal(args, &p)
+		return p.WaitMs > 0
+	default:
+		return false
+	}
 }
 
 func trimLeftSpace(b []byte) []byte {

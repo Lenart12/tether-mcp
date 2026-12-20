@@ -386,7 +386,25 @@ FROM tool_calls WHERE user_id = ? AND session_id = ? ORDER BY created_at ASC LIM
 		return nil, err
 	}
 	defer rows.Close()
+	return scanToolCalls(rows)
+}
 
+func (s *Store) ListRecentToolCallsByName(ctx context.Context, userID, sessionID, toolName string, limit int) ([]protocol.ToolCallLog, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	rows, err := s.db.QueryContext(ctx, `
+SELECT id, session_id, user_id, tool_name, arguments, output, is_error, duration_ms, created_at
+FROM tool_calls WHERE user_id = ? AND session_id = ? AND tool_name = ? AND is_error = 0 ORDER BY created_at DESC LIMIT ?
+`, userID, sessionID, toolName, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanToolCalls(rows)
+}
+
+func scanToolCalls(rows *sql.Rows) ([]protocol.ToolCallLog, error) {
 	var out []protocol.ToolCallLog
 	for rows.Next() {
 		var tc protocol.ToolCallLog
