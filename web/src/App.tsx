@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   api,
+  ApiError,
   approveCommand,
   AuthProbe,
   denyCommand,
   fetchApprovals,
   fetchUpdateStatus,
+  FileBaselineMeta,
   HandoffCard,
   HostRecord,
   IdleAlertPayload,
@@ -25,7 +27,16 @@ import {
   WorkspaceInfo,
 } from "./api";
 import type { DiffFile, SplitTab, Theme, ViewMode } from "./types/ui";
-import { baseName, buildStreamBlocks, extractChangedFiles, isOpenSession, parseViewFile, safeParseArgs } from "./utils/format";
+import {
+  baseName,
+  buildStreamBlocks,
+  extractChangedFiles,
+  isAgentWaitingForEvents,
+  isOpenSession,
+  normalizePlanSteps,
+  parseViewFile,
+  safeParseArgs,
+} from "./utils/format";
 import { Sidebar } from "./components/Sidebar";
 import { Topbar } from "./components/Topbar";
 import { TitleBar } from "./components/TitleBar";
@@ -59,6 +70,21 @@ function readTheme(): Theme {
   } catch {
     return "system";
   }
+}
+
+function isWaitingToolCall(call: ToolCallLog): boolean {
+  if (!call.running) return false;
+  if (call.tool_name === "check_events") return true;
+  if (call.tool_name === "manage_task") {
+    return String(safeParseArgs(call.arguments).action || "") === "poll";
+  }
+  return false;
+}
+
+function isEmptyCheckEvents(call: ToolCallLog): boolean {
+  if (call.running || call.is_error || call.tool_name !== "check_events") return false;
+  const out = safeParseArgs(call.output || "");
+  return out.count === 0 || Boolean(out.timed_out);
 }
 
 export default function App() {
@@ -192,6 +218,8 @@ export default function App() {
     if (tl && tl.session.id === sessionId) {
       for (let i = tl.tool_calls.length - 1; i >= 0; i--) {
         if (tl.tool_calls[i].tool_name === "notify_user") {
+          const args = safeParseArgs(tl.tool_calls[i].arguments);
+          if (!String(args.message || "").trim()) continue;
           ackId = tl.tool_calls[i].id;
           break;
         }
@@ -381,12 +409,23 @@ export default function App() {
         if (timelineReqSeq.current !== seq || selectedSessionIdRef.current !== sessionId) {
           return;
         }
-        setTimeline(tl);
+        const normalizedPlan = normalizePlanSteps(tl.plan);
+        setTimeline({ ...tl, plan: normalizedPlan });
         setSessions((prev) => (prev.some((s) => s.id === tl.session.id) ? prev : [...prev, tl.session]));
         if (isOpenSession(tl.session) && tl.tool_calls.length > 0) {
-          const lastCall = tl.tool_calls[tl.tool_calls.length - 1];
+          let lastCall: ToolCallLog | undefined;
+          for (let i = tl.tool_calls.length - 1; i >= 0; i--) {
+            const c = tl.tool_calls[i];
+            if (isWaitingToolCall(c) || isEmptyCheckEvents(c)) continue;
+            if (c.tool_name === "notify_user") {
+              const args = safeParseArgs(c.arguments);
+              if (!String(args.message || "").trim()) continue;
+            }
+            lastCall = c;
+            break;
+          }
           let needsAttention = false;
-          if (lastCall.tool_name === "notify_user") {
+          if (lastCall && lastCall.tool_name === "notify_user") {
             const args = safeParseArgs(lastCall.arguments);
             const dismissed = dismissedAttentionRef.current[tl.session.id];
             needsAttention =
@@ -441,15 +480,26 @@ export default function App() {
 
         case "tool_call": {
           const call = ev.payload as ToolCallLog;
-          markUnread(call.session_id);
-          if (call.tool_name === "notify_user") {
-            setBusyUntil((prev) => {
-              if (!prev[call.session_id]) return prev;
-              const next = { ...prev };
-              delete next[call.session_id];
-              return next;
-            });
+          const notifyArgs = call.tool_name === "notify_user" ? safeParseArgs(call.arguments) : null;
+          const planSteps =
+            notifyArgs && !call.is_error && !call.running ? normalizePlanSteps(notifyArgs.steps) : [];
+          if (notifyArgs) {
+            const hasMessage = Boolean(String(notifyArgs.message || "").trim());
+            if (hasMessage) {
+              markUnread(call.session_id);
+              setBusyUntil((prev) => {
+                if (!prev[call.session_id]) return prev;
+                const next = { ...prev };
+                delete next[call.session_id];
+                return next;
+              });
+            } else {
+              setBusyUntil((prev) => ({ ...prev, [call.session_id]: Date.now() + 20000 }));
+            }
+          } else if (isWaitingToolCall(call) || isEmptyCheckEvents(call)) {
+            // Waiting for user input or an empty poll does not clear attention or mark unread/busy.
           } else {
+            markUnread(call.session_id);
             setBusyUntil((prev) => ({ ...prev, [call.session_id]: Date.now() + (call.running ? 50000 : 20000) }));
             setAttentionSessions((prev) => {
               if (!prev[call.session_id]) return prev;
@@ -488,7 +538,8 @@ export default function App() {
                   snap.stdout_bytes + snap.stderr_bytes >= cur.stdout_bytes + cur.stderr_bytes);
               if (fresher) tasks = ti >= 0 ? tasks.map((t, i) => (i === ti ? snap : t)) : [...tasks, snap];
             }
-            return { ...prev, tool_calls: nextCalls, pending_events: nextPending, tasks };
+            const plan = planSteps.length > 0 ? planSteps : prev.plan;
+            return { ...prev, tool_calls: nextCalls, pending_events: nextPending, tasks, plan };
           });
           if (call.tool_name !== "init_workspace") {
             setIdleAlerts((prev) => {
@@ -578,6 +629,12 @@ export default function App() {
 
         case "user_notification": {
           const n = ev.payload as UserNotification;
+          const msg = (n.message || "").trim();
+          const steps = normalizePlanSteps(n.steps);
+          if (steps.length > 0) {
+            setTimeline((prev) => (prev && prev.session.id === n.session_id ? { ...prev, plan: steps } : prev));
+          }
+          if (!msg) break;
           markUnread(n.session_id);
           if (n.level === "attention" || n.blocked_on_user) {
             setDismissedAttention((prev) => {
@@ -588,7 +645,7 @@ export default function App() {
             });
             setAttentionSessions((prev) => ({ ...prev, [n.session_id]: true }));
             if (!desktopMode) {
-              triggerBrowserNotification("Gemini needs your input", n.message.slice(0, 140));
+              triggerBrowserNotification("Gemini needs your input", msg.slice(0, 140));
             }
           } else {
             setAttentionSessions((prev) => {
@@ -598,9 +655,23 @@ export default function App() {
               return next;
             });
             if (n.level === "done" && !desktopMode) {
-              triggerBrowserNotification("Gemini finished", n.message.slice(0, 140));
+              triggerBrowserNotification("Gemini finished", msg.slice(0, 140));
             }
           }
+          break;
+        }
+
+        case "baseline_updated": {
+          const meta = ev.payload as FileBaselineMeta;
+          const sid = ev.session_id;
+          if (!meta?.path || !sid) break;
+          setTimeline((prev) => {
+            if (!prev || prev.session.id !== sid) return prev;
+            const list = prev.baselines || [];
+            const idx = list.findIndex((b) => b.path === meta.path);
+            const baselines = idx >= 0 ? list.map((b, i) => (i === idx ? meta : b)) : [...list, meta];
+            return { ...prev, baselines };
+          });
           break;
         }
 
@@ -617,6 +688,13 @@ export default function App() {
         }
 
         case "host_updated": {
+          const payload = ev.payload as { default_config_host_id?: string } | undefined;
+          if (payload?.default_config_host_id !== undefined) {
+            const nextHostId = payload.default_config_host_id;
+            setAuth((prev) =>
+              prev?.user ? { ...prev, user: { ...prev.user, default_config_host_id: nextHostId } } : prev,
+            );
+          }
           void api
             .getHosts()
             .then((r) => setHosts(r.hosts || []))
@@ -692,6 +770,7 @@ export default function App() {
       "host_updated",
       "approval_requested",
       "approval_resolved",
+      "baseline_updated",
     ];
     for (const t of eventTypes) {
       es.addEventListener(t, parseAndDispatch);
@@ -771,6 +850,30 @@ export default function App() {
     setSplitTabs([]);
     setActiveSplitTabId(null);
   }, []);
+
+  const revertFile = useCallback(
+    async (sessionId: string, filePath: string, force = false) => {
+      try {
+        const res = await api.revertFile(sessionId, filePath, force);
+        setTimeline((prev) => {
+          if (!prev || prev.session.id !== sessionId) return prev;
+          const list = prev.baselines || [];
+          const idx = list.findIndex((b) => b.path === res.path || b.path === filePath);
+          const baselines =
+            idx >= 0 ? list.map((b, i) => (i === idx ? { ...b, reverted_at: res.reverted_at } : b)) : list;
+          return { ...prev, baselines };
+        });
+        showToast(`Reverted ${baseName(res.path || filePath)}`);
+      } catch (err) {
+        if (!force && err instanceof ApiError && (err.status === 409 || err.conflict)) {
+          throw err;
+        }
+        showToast(`Couldn't revert: ${(err as Error).message}`);
+        throw err;
+      }
+    },
+    [showToast],
+  );
 
   const downloadFile = useCallback(
     async (ws: string, relPath: string) => {
@@ -858,7 +961,10 @@ export default function App() {
     return counts;
   }, [unclaimedHandoffs]);
   const changedFiles = useMemo(() => (timeline ? extractChangedFiles(timeline.tool_calls) : []), [timeline]);
-  const streamBlocks = useMemo(() => (timeline ? buildStreamBlocks(timeline.tool_calls) : []), [timeline]);
+  const streamBlocks = useMemo(
+    () => (timeline ? buildStreamBlocks(timeline.tool_calls, timeline.plan) : []),
+    [timeline],
+  );
   const reviewId = splitTabs.find((t) => t.id === "review")?.reviewId;
   const reviewFiles = useMemo(() => {
     const block = streamBlocks.find((b) => b.id === reviewId);
@@ -1119,9 +1225,10 @@ export default function App() {
           onOpenFile={(p, lines) => void openFileTab(currentSession.id, p, lines)}
           onSendNote={async (note) => {
             try {
+              const waiting = isAgentWaitingForEvents(timelineRef.current);
               await api.addNote(currentSession.id, note);
               dismissAttention(currentSession.id);
-              showToast("Sent — Gemini gets it with its next step");
+              showToast(waiting ? "Sent — delivered to Gemini" : "Sent — Gemini gets it with its next step");
             } catch (err) {
               showToast(`Couldn't send: ${(err as Error).message}`);
               throw err;
@@ -1130,6 +1237,9 @@ export default function App() {
           onOpenTask={openTasksTab}
           onSelectSession={setSelectedSessionId}
           onCopy={copyText}
+          baselines={timeline?.baselines}
+          canRevert={isOpenSession(currentSession)}
+          onRevertFile={(p, force) => revertFile(currentSession.id, p, force)}
         />
         {paneMounted && shownSplitTab && (
           <SplitPane
@@ -1139,6 +1249,7 @@ export default function App() {
             changedFiles={reviewFiles}
             tasks={timeline?.tasks || []}
             workspaceName={sessionWorkspace}
+            workspacePath={currentSession.workspace}
             onSelectTab={setActiveSplitTabId}
             onCloseTab={closeSplitTab}
             onClosePane={closeSplitPane}
@@ -1157,6 +1268,9 @@ export default function App() {
                 .stopTask(currentSession.id, tid)
                 .catch((err) => showToast(`Couldn't stop: ${(err as Error).message}`))
             }
+            baselines={timeline?.baselines}
+            canRevert={isOpenSession(currentSession)}
+            onRevertFile={(p, force) => revertFile(currentSession.id, p, force)}
           />
         )}
       </div>
@@ -1234,7 +1348,8 @@ export default function App() {
             (busyUntil[s.id] || 0) > now ||
               Object.keys(runningTasks[s.id] || {}).length > 0 ||
               (timeline?.session.id === s.id &&
-                (timeline.tasks.some((t) => t.state === "running") || timeline.tool_calls.some((c) => c.running))),
+                (timeline.tasks.some((t) => t.state === "running") ||
+                  timeline.tool_calls.some((c) => c.running && !isWaitingToolCall(c)))),
           ]),
         )}
         attention={Object.fromEntries(

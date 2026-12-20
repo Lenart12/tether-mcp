@@ -144,7 +144,15 @@
 .work-group {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
+}
+
+.work-toggle-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex-wrap: wrap;
 }
 
 .work-toggle {
@@ -154,10 +162,29 @@
   color: var(--text-secondary);
   width: fit-content;
   max-width: 100%;
+  min-width: 0;
 }
 
 .work-toggle:hover {
   color: var(--text-primary);
+}
+
+.plan-steps-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 6px;
+  margin: -2px -6px;
+  border-radius: 6px;
+  font-size: 13px;
+  color: var(--text-primary);
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background var(--motion) var(--ease);
+}
+
+.plan-steps-trigger:hover {
+  background: color-mix(in srgb, var(--bg-hover) 55%, transparent);
 }
 
 .work-steps {
@@ -167,6 +194,10 @@
   padding-left: 12px;
   margin-left: 5px;
   border-left: 1px solid var(--border);
+}
+
+.work-plan-slot {
+  margin: 4px 0;
 }
 
 .tool-row {
@@ -538,18 +569,148 @@ button.changes-bar-btn:hover {
 .changes-file-row {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   width: 100%;
-  padding: 5px 10px;
+  padding: 0 6px 0 0;
   border-radius: 6px;
   font-size: 12.5px;
   color: var(--text-primary);
-  text-align: left;
+  cursor: pointer;
   transition: background var(--motion) var(--ease);
 }
 
-.changes-file-row:hover {
+.changes-file-row:hover:not(:has(.revert-btn:hover)) {
   background: color-mix(in srgb, var(--bg-hover) 55%, transparent);
+}
+
+.changes-file-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 4px 5px 10px;
+  text-align: left;
+}
+
+.plan-progress-ring {
+  flex-shrink: 0;
+  color: var(--text-primary);
+}
+
+.plan-spinner {
+  grid-template-columns: repeat(2, 4.5px);
+  gap: 1.5px;
+  color: var(--text-primary);
+  flex-shrink: 0;
+}
+
+.plan-spinner i {
+  width: 4.5px;
+  height: 4.5px;
+}
+
+.plan-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+}
+
+.plan-step-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 1px 0;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+.plan-step-row.in-progress {
+  color: var(--text-primary);
+  font-weight: 500;
+}
+
+.plan-step-row.skipped {
+  color: var(--text-muted);
+  text-decoration: line-through;
+}
+
+.plan-step-icon {
+  width: 14px;
+  height: 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.plan-icon-done {
+  color: var(--text-secondary);
+}
+
+.plan-icon-pending {
+  color: var(--text-muted);
+  opacity: 0.7;
+}
+
+.plan-icon-skipped {
+  color: var(--text-muted);
+  opacity: 0.65;
+}
+
+.revert-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
+  color: var(--text-secondary);
+  transition:
+    background var(--motion) var(--ease),
+    color var(--motion) var(--ease),
+    border-color var(--motion) var(--ease);
+}
+
+.revert-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.revert-btn.confirm {
+  background: var(--tint-amber);
+  border-color: color-mix(in srgb, var(--accent-amber) 35%, transparent);
+  color: var(--accent-amber);
+}
+
+.revert-btn.confirm:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent-amber) 18%, transparent);
+  color: var(--accent-amber);
+}
+
+.revert-btn.conflict {
+  background: var(--tint-red);
+  border-color: color-mix(in srgb, var(--accent-red) 35%, transparent);
+  color: var(--accent-red);
+}
+
+.revert-btn.conflict:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent-red) 18%, transparent);
+  color: var(--accent-red);
+}
+
+.revert-btn:disabled {
+  opacity: 0.55;
 }
 
 .composer {
@@ -840,11 +1001,21 @@ button.chip.active {
   background: var(--bg-app);
   font-size: 12.5px;
   color: var(--text-primary);
-  text-align: left;
+  cursor: pointer;
 }
 
-.review-file-head:hover {
+.review-file-head:hover:not(:has(.revert-btn:hover)) {
   background: color-mix(in srgb, var(--bg-hover) 40%, var(--bg-app));
+}
+
+.review-file-toggle {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  text-align: left;
 }
 
 .line-num {

@@ -1,11 +1,12 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ChevronRight, Copy, Download, FileDiff, PanelRightClose, Send, Square, SquareTerminal, X } from "lucide-react";
-import type { TaskInfo } from "../api";
+import type { FileBaselineMeta, TaskInfo } from "../api";
 import type { DiffFile, SplitTab } from "../types/ui";
-import { taskDotClass } from "../utils/format";
+import { findBaseline, taskDotClass } from "../utils/format";
 import { DiffCodeViewer, PlainCodeViewer } from "./CodeViewer";
 import { Collapse } from "./Collapse";
 import { FileIcon, FileLabel } from "./FileIcon";
+import { RevertButton } from "./RevertButton";
 
 export function SplitPane({
   tabs,
@@ -14,6 +15,7 @@ export function SplitPane({
   changedFiles,
   tasks,
   workspaceName,
+  workspacePath,
   onSelectTab,
   onCloseTab,
   onClosePane,
@@ -21,6 +23,9 @@ export function SplitPane({
   onDownloadFile,
   onSendTaskInput,
   onStopTask,
+  baselines,
+  canRevert,
+  onRevertFile,
 }: {
   tabs: SplitTab[];
   activeTab: SplitTab;
@@ -28,6 +33,7 @@ export function SplitPane({
   changedFiles: DiffFile[];
   tasks: TaskInfo[];
   workspaceName?: string;
+  workspacePath?: string;
   onSelectTab: (id: string) => void;
   onCloseTab: (id: string) => void;
   onClosePane: () => void;
@@ -35,6 +41,9 @@ export function SplitPane({
   onDownloadFile: (workspace: string, relPath: string) => void;
   onSendTaskInput: (taskId: string, input: string) => Promise<void>;
   onStopTask: (taskId: string) => void;
+  baselines?: FileBaselineMeta[];
+  canRevert?: boolean;
+  onRevertFile?: (path: string, force?: boolean) => Promise<void>;
 }) {
   useEffect(() => {
     if (activeTab.taskId) document.getElementById(`task-${activeTab.taskId}`)?.scrollIntoView({ block: "nearest" });
@@ -79,7 +88,13 @@ export function SplitPane({
       ) : activeTab.kind === "review" ? (
         <div className="split-body">
           {changedFiles.map((df) => (
-            <ReviewFile key={df.path} file={df} />
+            <ReviewFile
+              key={df.path}
+              file={df}
+              baseline={findBaseline(baselines, df.path, workspacePath)}
+              canRevert={canRevert}
+              onRevertFile={onRevertFile}
+            />
           ))}
         </div>
       ) : (
@@ -89,6 +104,14 @@ export function SplitPane({
               {activeTab.path}
             </span>
             {activeTab.note && <span className="faint">{activeTab.note}</span>}
+            {activeTab.kind === "diff" && activeTab.path && (
+              <RevertButton
+                path={activeTab.path}
+                baseline={findBaseline(baselines, activeTab.path, workspacePath)}
+                canRevert={canRevert}
+                onRevert={onRevertFile}
+              />
+            )}
             <button className="icon-btn" title="Copy path" onClick={() => onCopy(activeTab.path!, "Path copied")}>
               <Copy size={13} />
             </button>
@@ -119,16 +142,29 @@ export function SplitPane({
   );
 }
 
-function ReviewFile({ file }: { file: DiffFile }) {
+function ReviewFile({
+  file,
+  baseline,
+  canRevert,
+  onRevertFile,
+}: {
+  file: DiffFile;
+  baseline?: FileBaselineMeta;
+  canRevert?: boolean;
+  onRevertFile?: (path: string, force?: boolean) => Promise<void>;
+}) {
   const [open, setOpen] = useState(true);
   return (
     <div className="review-file">
-      <button className="review-file-head" title={file.path} aria-expanded={open} onClick={() => setOpen((v) => !v)}>
-        <FileLabel path={file.path} />
-        <span className="diff-add">+{file.added}</span>
-        <span className="diff-del">-{file.removed}</span>
+      <div className="review-file-head" onClick={() => setOpen((v) => !v)}>
+        <button type="button" className="review-file-toggle" title={file.path} aria-expanded={open}>
+          <FileLabel path={file.path} />
+          <span className="diff-add">+{file.added}</span>
+          <span className="diff-del">-{file.removed}</span>
+        </button>
+        <RevertButton path={file.path} baseline={baseline} canRevert={canRevert} onRevert={onRevertFile} />
         <ChevronRight size={14} className={`chev muted ${open ? "open" : ""}`} />
-      </button>
+      </div>
       <Collapse open={open}>
         <DiffCodeViewer text={file.diffText} path={file.path} />
       </Collapse>

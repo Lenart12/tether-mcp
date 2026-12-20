@@ -11,13 +11,31 @@ import {
   Laptop,
   SquareTerminal,
 } from "lucide-react";
-import type { HandoffCard as Handoff, IdleAlertPayload, SessionInfo, SessionTimeline } from "../api";
+import type {
+  FileBaselineMeta,
+  HandoffCard as Handoff,
+  IdleAlertPayload,
+  PlanStep,
+  SessionInfo,
+  SessionTimeline,
+} from "../api";
 import type { DiffFile, StreamBlock } from "../types/ui";
 import { FileIcon, FileLabel } from "./FileIcon";
-import { baseName, isOpenSession, knownTasks, machineName, sessionDisplayName, sessionProject } from "../utils/format";
+import {
+  baseName,
+  findBaseline,
+  isAgentWaitingForEvents,
+  isOpenSession,
+  knownTasks,
+  machineName,
+  sessionDisplayName,
+  sessionProject,
+} from "../utils/format";
 import { Collapse } from "./Collapse";
 import { HandoffCard } from "./HandoffCard";
 import { MarkdownBlock } from "./MarkdownBlock";
+import { PlanChecklist, PlanStepsToggle, usePlanBoxOpen } from "./PlanChecklist";
+import { RevertButton } from "./RevertButton";
 import { WorkGroupView } from "./WorkGroup";
 
 export function SessionStream({
@@ -38,6 +56,9 @@ export function SessionStream({
   onOpenTask,
   onSelectSession,
   onCopy,
+  baselines,
+  canRevert,
+  onRevertFile,
 }: {
   session: SessionInfo;
   sessionsById: Record<string, SessionInfo>;
@@ -56,6 +77,9 @@ export function SessionStream({
   onOpenTask: (taskId?: string) => void;
   onSelectSession: (sessionId: string) => void;
   onCopy: (text: string, label?: string) => void;
+  baselines?: FileBaselineMeta[];
+  canRevert?: boolean;
+  onRevertFile?: (path: string, force?: boolean) => Promise<void>;
 }) {
   const [noteDraft, setNoteDraft] = useState("");
   const [sendingNote, setSendingNote] = useState(false);
@@ -78,6 +102,16 @@ export function SessionStream({
   const waitingTitle = idleAlert?.latest_event?.title || pending[pending.length - 1]?.title;
   const runningCount = (timeline?.tasks || []).filter((t) => t.state === "running").length;
   const tasks = useMemo(() => knownTasks(timeline), [timeline]);
+  const isWaiting = useMemo(() => isAgentWaitingForEvents(timeline), [timeline]);
+  const lastPlanBlockId = useMemo(() => {
+    for (let i = streamBlocks.length - 1; i >= 0; i--) {
+      const b = streamBlocks[i];
+      if (b.kind === "plan" || (b.kind === "work_group" && b.steps && b.steps.length > 0)) {
+        return b.id;
+      }
+    }
+    return null;
+  }, [streamBlocks]);
 
   const submitNote = async (e?: React.FormEvent) => {
     e?.preventDefault();
@@ -128,10 +162,22 @@ export function SessionStream({
                     calls={block.calls}
                     totalMs={block.totalMs}
                     defaultOpen={idx === streamBlocks.length - 1}
+                    steps={block.steps}
+                    planAfterIndex={block.planAfterIndex}
+                    isLatestPlan={block.id === lastPlanBlockId}
                     onOpenDiff={onOpenDiff}
                     onOpenFile={onOpenFile}
                     tasks={tasks}
                     onOpenTask={onOpenTask}
+                  />
+                );
+              }
+              if (block.kind === "plan") {
+                return (
+                  <StandalonePlanBlock
+                    key={block.id}
+                    steps={block.steps}
+                    isLatestPlan={block.id === lastPlanBlockId}
                   />
                 );
               }
@@ -166,8 +212,12 @@ export function SessionStream({
                   <ChangesCard
                     key={block.id}
                     files={block.files}
+                    workspace={session.workspace}
                     onOpenReview={() => onOpenReview(block.id)}
                     onOpenDiff={onOpenDiff}
+                    baselines={baselines}
+                    canRevert={canRevert}
+                    onRevertFile={onRevertFile}
                   />
                 );
               }
@@ -189,6 +239,21 @@ export function SessionStream({
       </div>
 
       <div className="composer-wrap">
+        {runningCount > 0 && (
+          <button className="changes-bar" onClick={() => onOpenTask()}>
+            <span className="changes-bar-meta">
+              <span className="dot green pulse" />
+              <span>
+                {runningCount} task{runningCount === 1 ? "" : "s"} running
+              </span>
+              <ChevronRight size={13} className="muted" />
+            </span>
+            <span className="changes-bar-btn">
+              <SquareTerminal size={13} /> Show
+            </span>
+          </button>
+        )}
+
         {active && waitingCount > 0 && (
           <div className="banner">
             <AlertTriangle size={16} />
@@ -231,21 +296,6 @@ export function SessionStream({
           </div>
         )}
 
-        {runningCount > 0 && (
-          <button className="changes-bar" onClick={() => onOpenTask()}>
-            <span className="changes-bar-meta">
-              <span className="dot green pulse" />
-              <span>
-                {runningCount} task{runningCount === 1 ? "" : "s"} running
-              </span>
-              <ChevronRight size={13} className="muted" />
-            </span>
-            <span className="changes-bar-btn">
-              <SquareTerminal size={13} /> Show
-            </span>
-          </button>
-        )}
-
         <form className="composer" onSubmit={submitNote}>
           <div className="composer-chips">
             <span className="chip">
@@ -271,7 +321,11 @@ export function SessionStream({
             <div className="row composer-box">
               <textarea
                 rows={1}
-                placeholder="Message Gemini — it gets this with its next step"
+                placeholder={
+                  isWaiting
+                    ? "Gemini is waiting — your message reaches it now"
+                    : "Message Gemini — it gets this with its next step"
+                }
                 value={noteDraft}
                 ref={(el) => {
                   if (!el) return;
@@ -351,14 +405,36 @@ function ClaimedHandoffRow({
   );
 }
 
+function StandalonePlanBlock({ steps, isLatestPlan }: { steps: PlanStep[]; isLatestPlan: boolean }) {
+  const [open, toggle] = usePlanBoxOpen(steps, isLatestPlan);
+  return (
+    <div className="work-group">
+      <div className="work-toggle-row">
+        <PlanStepsToggle steps={steps} open={open} onToggle={toggle} />
+      </div>
+      <Collapse open={open}>
+        <PlanChecklist steps={steps} />
+      </Collapse>
+    </div>
+  );
+}
+
 function ChangesCard({
   files,
+  workspace,
   onOpenReview,
   onOpenDiff,
+  baselines,
+  canRevert,
+  onRevertFile,
 }: {
   files: DiffFile[];
+  workspace?: string;
   onOpenReview: () => void;
   onOpenDiff: (df: DiffFile) => void;
+  baselines?: FileBaselineMeta[];
+  canRevert?: boolean;
+  onRevertFile?: (path: string, force?: boolean) => Promise<void>;
 }) {
   const [open, setOpen] = useState(false);
   const added = files.reduce((a, f) => a + f.added, 0);
@@ -390,19 +466,21 @@ function ChangesCard({
       <Collapse open={open}>
         <div className="changes-files">
           {files.map((df) => (
-            <button
-              key={df.path}
-              type="button"
-              className="changes-file-row"
-              title={df.path}
-              onClick={() => onOpenDiff(df)}
-            >
-              <FileLabel path={df.path} />
-              <span className="changes-bar-diff">
-                <span className="diff-add">+{df.added}</span>
-                <span className="diff-del">-{df.removed}</span>
-              </span>
-            </button>
+            <div key={df.path} className="changes-file-row" onClick={() => onOpenDiff(df)}>
+              <button type="button" className="changes-file-main" title={df.path}>
+                <FileLabel path={df.path} />
+                <span className="changes-bar-diff">
+                  <span className="diff-add">+{df.added}</span>
+                  <span className="diff-del">-{df.removed}</span>
+                </span>
+              </button>
+              <RevertButton
+                path={df.path}
+                baseline={findBaseline(baselines, df.path, workspace)}
+                canRevert={canRevert}
+                onRevert={onRevertFile}
+              />
+            </div>
           ))}
         </div>
       </Collapse>

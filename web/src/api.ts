@@ -165,14 +165,35 @@ export interface IdleAlertPayload {
   prompt: string;
 }
 
+export interface PlanStep {
+  title: string;
+  status: "pending" | "in_progress" | "done" | "skipped";
+}
+
+export interface FileBaselineMeta {
+  path: string;
+  existed: boolean;
+  linked_path?: string;
+  reverted_at?: string;
+  created_at: string;
+}
+
+export interface RevertFileResponse {
+  ok: true;
+  path: string;
+  action: "restored" | "deleted";
+  reverted_at: string;
+}
+
 export interface UserNotification {
   id: string;
   session_id: string;
   user_id: string;
-  message: string;
+  message?: string;
   level: "info" | "done" | "attention";
   paths_to_review?: string[];
   blocked_on_user?: boolean;
+  steps?: PlanStep[];
   created_at: string;
 }
 
@@ -196,6 +217,8 @@ export interface SessionTimeline {
   tasks: TaskInfo[];
   handoffs: HandoffCard[];
   pending_events: SessionEvent[];
+  plan?: PlanStep[];
+  baselines?: FileBaselineMeta[];
 }
 
 export interface UIStreamEvent<T = unknown> {
@@ -210,10 +233,22 @@ export interface UIStreamEvent<T = unknown> {
     | "task_updated"
     | "host_updated"
     | "approval_requested"
-    | "approval_resolved";
+    | "approval_resolved"
+    | "baseline_updated";
   session_id?: string;
   payload: T;
   timestamp: string;
+}
+
+export class ApiError extends Error {
+  status: number;
+  conflict?: boolean;
+  constructor(message: string, status: number, conflict?: boolean) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.conflict = conflict;
+  }
 }
 
 async function reqJSON<T>(url: string, init?: RequestInit): Promise<T> {
@@ -230,8 +265,9 @@ async function reqJSON<T>(url: string, init?: RequestInit): Promise<T> {
     data = { error: text };
   }
   if (!res.ok) {
-    const errMsg = (data as { error?: string })?.error || `HTTP ${res.status}`;
-    throw new Error(errMsg);
+    const obj = data as { error?: string; conflict?: boolean };
+    const errMsg = obj?.error || `HTTP ${res.status}`;
+    throw new ApiError(errMsg, res.status, Boolean(obj?.conflict));
   }
   return data as T;
 }
@@ -287,6 +323,11 @@ export const api = {
     reqJSON<{ path: string; content: string }>(
       `/api/sessions/${encodeURIComponent(id)}/file?path=${encodeURIComponent(filePath)}`
     ),
+  revertFile: (sessionId: string, path: string, force = false) =>
+    reqJSON<RevertFileResponse>(`/api/sessions/${encodeURIComponent(sessionId)}/files/revert`, {
+      method: "POST",
+      body: JSON.stringify(force ? { path, force: true } : { path }),
+    }),
   addNote: (id: string, note: string) =>
     reqJSON<SessionEvent>(`/api/sessions/${encodeURIComponent(id)}/notes`, {
       method: "POST",
